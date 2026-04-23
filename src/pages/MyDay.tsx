@@ -712,10 +712,10 @@ export default function MyDay() {
                     <button
                       onClick={() => handleStart(job)}
                       disabled={updateJob.isPending}
-                      className={`flex-1 py-2.5 rounded-md font-medium text-sm transition-colors ${
+                      className={`flex-1 py-2.5 rounded-md font-medium text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 focus-visible:ring-brand-green disabled:opacity-50 disabled:cursor-not-allowed ${
                         isNext
                           ? 'bg-brand-green text-white hover:bg-brand-accent'
-                          : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                          : 'bg-brand-gold text-brand-green hover:bg-brand-goldLight'
                       }`}
                     >
                       Start &rarr; Navigate
