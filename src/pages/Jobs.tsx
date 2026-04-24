@@ -158,13 +158,13 @@ export default function Jobs() {
                     )}
                     <Link
                       to={`/jobs/${job.id}/edit`}
-                      className="text-xs text-brand-green hover:text-brand-accent px-2 py-1"
+                      className="text-xs bg-green-100 text-brand-green px-2 py-1 rounded font-medium hover:bg-green-200 transition-colors"
                     >
                       Edit
                     </Link>
                     <button
                       onClick={() => handleDelete(job.id)}
-                      className="text-xs text-red-500 hover:text-red-700 px-2 py-1"
+                      className="text-xs bg-red-100 text-red-700 px-2 py-1 rounded font-medium hover:bg-red-200 transition-colors"
                     >
                       Delete
                     </button>
