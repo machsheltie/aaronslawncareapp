@@ -8,6 +8,9 @@ export type Config = {
   storage: { endpoint: string; bucket: string; accessKeyId: string; secretAccessKey: string } | null;
   // HMAC key for invoice photo links (/api/p). Null disables them.
   photoLinkSecret: string | null;
+  // Null unless STRIPE_SECRET_KEY is set; Stripe routes then answer 503. The webhook route also
+  // needs STRIPE_WEBHOOK_SECRET.
+  stripe: { secretKey: string; webhookSecret: string | null } | null;
 };
 
 // The browser's Origin header is scheme://host[:port] with no trailing slash, so
@@ -63,5 +66,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     trustedProxyHops,
     storage: loadStorage(env),
     photoLinkSecret: env.PHOTO_LINK_SECRET || null,
+    stripe: env.STRIPE_SECRET_KEY
+      ? { secretKey: env.STRIPE_SECRET_KEY, webhookSecret: env.STRIPE_WEBHOOK_SECRET || null }
+      : null,
   };
 }

@@ -1,4 +1,5 @@
 import http from 'node:http';
+import Stripe from 'stripe';
 import { loadConfig } from './config.ts';
 import { createPgDb } from './db.ts';
 import { runMigrations } from './migrate.ts';
@@ -8,12 +9,20 @@ import { registerAuthRoutes } from './auth/routes.ts';
 import { QUERYABLE_TABLES, loadSchema } from './query/schema.ts';
 import { registerQueryRoutes } from './query/routes.ts';
 import { registerStorageRoutes } from './storage/routes.ts';
+import { registerStripeRoutes } from './stripe/routes.ts';
 import { createShutdown } from './shutdown.ts';
 
 const config = loadConfig(process.env);
 const db = createPgDb(config.databaseUrl);
 await runMigrations(db, new URL('../migrations/', import.meta.url));
 const schema = await loadSchema(db, QUERYABLE_TABLES);
+const stripe = config.stripe
+  ? new Stripe(config.stripe.secretKey, {
+      // Pinned: the account's webhook payloads and the app depend on 2023-10-16; the SDK's types
+      // only accept its own latest version string.
+      apiVersion: '2023-10-16' as Stripe.LatestApiVersion,
+    })
+  : null;
 
 const app = createApp({
   db,
@@ -23,6 +32,7 @@ const app = createApp({
     registerAuthRoutes(r, { db, config });
     registerQueryRoutes(r, { db, schema });
     registerStorageRoutes(r, { db, config });
+    registerStripeRoutes(r, { db, config, stripe, publicOrigin: config.appOrigin });
   },
 });
 

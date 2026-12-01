@@ -62,6 +62,7 @@ async function setup(opts: { storage?: boolean; secret?: boolean } = {}) {
         ? null
         : { endpoint: fake.endpoint, bucket: 'test-bucket', accessKeyId: 'AKID', secretAccessKey: 'sk-test' },
     photoLinkSecret: opts.secret === false ? null : SECRET,
+    stripe: null,
   };
   const db = await createTestDb({ business: true });
   dbs.push(db);

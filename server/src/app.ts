@@ -44,10 +44,11 @@ export function createApp(deps: {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const safe = method === 'GET' || method === 'HEAD';
 
-    if (!safe && req.headers.origin !== deps.config.appOrigin) {
+    // Matched first only so a route can opt out of the Origin check; an unknown path still gets 403.
+    const route = router.match(method, url.pathname);
+    if (!safe && !route?.skipOrigin && req.headers.origin !== deps.config.appOrigin) {
       throw new HttpError(403, 'BAD_ORIGIN', 'Origin not allowed');
     }
-    const route = router.match(method, url.pathname);
     if (!route) throw new HttpError(404, 'NOT_FOUND', 'Not found');
 
     const cookies = parseCookies(req.headers.cookie);

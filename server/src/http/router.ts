@@ -28,15 +28,21 @@ export type Reply = {
 export type Handler = (ctx: Ctx) => Promise<Reply>;
 
 // rawBody: ctx.body is the request bytes as a Buffer (at most that many; 413 past it), not parsed JSON.
-export type RouteOptions = { auth?: boolean; rawBody?: number };
+// skipOrigin: a non-GET request needs no matching Origin header (for server-to-server callers like Stripe).
+export type RouteOptions = { auth?: boolean; rawBody?: number; skipOrigin?: boolean };
 
-type Route = { handler: Handler; auth: boolean; rawBody?: number };
+type Route = { handler: Handler; auth: boolean; rawBody?: number; skipOrigin: boolean };
 
 export function createRouter() {
   const routes = new Map<string, Route>();
   return {
     add(method: string, path: string, handler: Handler, opts?: RouteOptions): void {
-      routes.set(`${method.toUpperCase()} ${path}`, { handler, auth: opts?.auth ?? false, rawBody: opts?.rawBody });
+      routes.set(`${method.toUpperCase()} ${path}`, {
+        handler,
+        auth: opts?.auth ?? false,
+        rawBody: opts?.rawBody,
+        skipOrigin: opts?.skipOrigin ?? false,
+      });
     },
     match(method: string, path: string): Route | undefined {
       return routes.get(`${method.toUpperCase()} ${path}`);

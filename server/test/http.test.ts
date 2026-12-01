@@ -10,7 +10,7 @@ import type { Db } from '../src/db.ts';
 
 const ORIGIN = 'https://app.example';
 const config = {
-  databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, trustedProxyHops: 1, storage: null, photoLinkSecret: null,
+  databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, trustedProxyHops: 1, storage: null, photoLinkSecret: null, stripe: null,
 };
 const db: Db = { query: async () => ({ rows: [] }) };
 const servers: http.Server[] = [];
@@ -191,7 +191,7 @@ test('loadConfig', () => {
   assert.throws(() => loadConfig({ DATABASE_URL: 'x' }));
   const O = 'https://x.netlify.app';
   assert.deepEqual(loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: O }), {
-    databaseUrl: 'd', appOrigin: O, port: 3000, cookieSecure: true, trustedProxyHops: 1, storage: null, photoLinkSecret: null,
+    databaseUrl: 'd', appOrigin: O, port: 3000, cookieSecure: true, trustedProxyHops: 1, storage: null, photoLinkSecret: null, stripe: null,
   });
   const c = loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: O, PORT: '8080', COOKIE_SECURE: 'false' });
   assert.equal(c.port, 8080);
@@ -224,6 +224,22 @@ test('loadConfig storage settings and photo link secret', () => {
   assert.equal(loadConfig(base).photoLinkSecret, null);
   assert.equal(loadConfig({ ...base, PHOTO_LINK_SECRET: '' }).photoLinkSecret, null);
   assert.equal(loadConfig({ ...base, PHOTO_LINK_SECRET: 'abc' }).photoLinkSecret, 'abc');
+});
+
+test('loadConfig Stripe settings', () => {
+  const base = { DATABASE_URL: 'd', APP_ORIGIN: 'https://x.netlify.app' };
+  assert.equal(loadConfig(base).stripe, null);
+  assert.equal(loadConfig({ ...base, STRIPE_SECRET_KEY: '' }).stripe, null);
+  assert.equal(loadConfig({ ...base, STRIPE_WEBHOOK_SECRET: 'whsec_1' }).stripe, null);
+  assert.deepEqual(loadConfig({ ...base, STRIPE_SECRET_KEY: 'sk_1' }).stripe, { secretKey: 'sk_1', webhookSecret: null });
+  assert.deepEqual(loadConfig({ ...base, STRIPE_SECRET_KEY: 'sk_1', STRIPE_WEBHOOK_SECRET: '' }).stripe, {
+    secretKey: 'sk_1',
+    webhookSecret: null,
+  });
+  assert.deepEqual(loadConfig({ ...base, STRIPE_SECRET_KEY: 'sk_1', STRIPE_WEBHOOK_SECRET: 'whsec_1' }).stripe, {
+    secretKey: 'sk_1',
+    webhookSecret: 'whsec_1',
+  });
 });
 
 test('loadConfig normalizes APP_ORIGIN to a bare origin', () => {
