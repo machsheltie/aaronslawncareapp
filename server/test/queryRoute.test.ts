@@ -13,7 +13,7 @@ import type { Schema } from '../src/query/schema.ts';
 import { createTestDb } from './helpers.ts';
 
 const ORIGIN = 'https://app.example';
-const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, trustedProxyHops: 1 };
+const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, trustedProxyHops: 1, storage: null, photoLinkSecret: null };
 const PASSWORD = 'correct horse battery';
 const EMAIL = 'aaron@example.com';
 

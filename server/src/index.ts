@@ -7,6 +7,7 @@ import { getSessionUser } from './auth/sessions.ts';
 import { registerAuthRoutes } from './auth/routes.ts';
 import { QUERYABLE_TABLES, loadSchema } from './query/schema.ts';
 import { registerQueryRoutes } from './query/routes.ts';
+import { registerStorageRoutes } from './storage/routes.ts';
 import { createShutdown } from './shutdown.ts';
 
 const config = loadConfig(process.env);
@@ -21,6 +22,7 @@ const app = createApp({
   routes: (r) => {
     registerAuthRoutes(r, { db, config });
     registerQueryRoutes(r, { db, schema });
+    registerStorageRoutes(r, { db, config });
   },
 });
 

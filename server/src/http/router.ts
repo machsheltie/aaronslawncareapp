@@ -27,13 +27,16 @@ export type Reply = {
 
 export type Handler = (ctx: Ctx) => Promise<Reply>;
 
-type Route = { handler: Handler; auth: boolean };
+// rawBody: ctx.body is the request bytes as a Buffer (at most that many; 413 past it), not parsed JSON.
+export type RouteOptions = { auth?: boolean; rawBody?: number };
+
+type Route = { handler: Handler; auth: boolean; rawBody?: number };
 
 export function createRouter() {
   const routes = new Map<string, Route>();
   return {
-    add(method: string, path: string, handler: Handler, opts?: { auth?: boolean }): void {
-      routes.set(`${method.toUpperCase()} ${path}`, { handler, auth: opts?.auth ?? false });
+    add(method: string, path: string, handler: Handler, opts?: RouteOptions): void {
+      routes.set(`${method.toUpperCase()} ${path}`, { handler, auth: opts?.auth ?? false, rawBody: opts?.rawBody });
     },
     match(method: string, path: string): Route | undefined {
       return routes.get(`${method.toUpperCase()} ${path}`);

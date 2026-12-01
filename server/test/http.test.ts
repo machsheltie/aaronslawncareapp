@@ -9,7 +9,9 @@ import { loadConfig } from '../src/config.ts';
 import type { Db } from '../src/db.ts';
 
 const ORIGIN = 'https://app.example';
-const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, trustedProxyHops: 1 };
+const config = {
+  databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, trustedProxyHops: 1, storage: null, photoLinkSecret: null,
+};
 const db: Db = { query: async () => ({ rows: [] }) };
 const servers: http.Server[] = [];
 
@@ -20,6 +22,15 @@ async function start(hops = 1, resolveUser = async (_t: string | undefined) => n
     resolveUser,
     routes: (r) => {
       r.add('POST', '/api/echo', async (ctx) => ({ status: 200, json: { body: ctx.body, ip: ctx.ip } }));
+      r.add(
+        'POST',
+        '/api/raw',
+        async (ctx) => ({
+          status: 200,
+          json: { isBuffer: Buffer.isBuffer(ctx.body), text: (ctx.body as Buffer).toString('latin1') },
+        }),
+        { rawBody: 10 },
+      );
       r.add('GET', '/api/private', async (ctx) => ({ status: 200, json: { user: ctx.user } }), { auth: true });
       r.add('GET', '/api/boom', async () => {
         throw new Error('secret stack detail');
@@ -106,6 +117,21 @@ test('oversized body is 413', async () => {
   assert.equal(res.status, 413);
 });
 
+test('rawBody routes get the bytes as a Buffer, unparsed, with their own limit', async () => {
+  const base = await start();
+  const json = await post(base, '/api/raw', '{"a":1}', ORIGIN);
+  assert.deepEqual(await json.json(), { isBuffer: true, text: '{"a":1}' });
+  const notJson = await post(base, '/api/raw', '{nope', ORIGIN);
+  assert.deepEqual(await notJson.json(), { isBuffer: true, text: '{nope' });
+  const empty = await post(base, '/api/raw', '', ORIGIN);
+  assert.deepEqual(await empty.json(), { isBuffer: true, text: '' });
+  assert.equal((await post(base, '/api/raw', 'x'.repeat(10), ORIGIN)).status, 200);
+  const big = await post(base, '/api/raw', 'x'.repeat(11), ORIGIN);
+  assert.equal(big.status, 413);
+  assert.equal(((await big.json()) as any).error.code, 'TOO_LARGE');
+  assert.equal((await post(base, '/api/raw', 'x', 'https://evil.example')).status, 403);
+});
+
 test('malformed JSON is 400 BAD_JSON', async () => {
   const base = await start();
   const res = await post(base, '/api/echo', '{nope', ORIGIN);
@@ -165,7 +191,7 @@ test('loadConfig', () => {
   assert.throws(() => loadConfig({ DATABASE_URL: 'x' }));
   const O = 'https://x.netlify.app';
   assert.deepEqual(loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: O }), {
-    databaseUrl: 'd', appOrigin: O, port: 3000, cookieSecure: true, trustedProxyHops: 1,
+    databaseUrl: 'd', appOrigin: O, port: 3000, cookieSecure: true, trustedProxyHops: 1, storage: null, photoLinkSecret: null,
   });
   const c = loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: O, PORT: '8080', COOKIE_SECURE: 'false' });
   assert.equal(c.port, 8080);
@@ -175,6 +201,29 @@ test('loadConfig', () => {
   for (const bad of ['0', '-1', '1.5', 'abc', '']) {
     assert.throws(() => loadConfig({ ...base, TRUSTED_PROXY_HOPS: bad }), bad);
   }
+});
+
+test('loadConfig storage settings and photo link secret', () => {
+  const base = { DATABASE_URL: 'd', APP_ORIGIN: 'https://x.netlify.app' };
+  const s3 = {
+    S3_ENDPOINT: 'https://t3.storageapi.dev',
+    S3_BUCKET: 'bkt',
+    S3_ACCESS_KEY_ID: 'AKID',
+    S3_SECRET_ACCESS_KEY: 'sk',
+  };
+  assert.deepEqual(loadConfig({ ...base, ...s3 }).storage, {
+    endpoint: 'https://t3.storageapi.dev', bucket: 'bkt', accessKeyId: 'AKID', secretAccessKey: 'sk',
+  });
+  for (const name of Object.keys(s3)) {
+    assert.equal(loadConfig({ ...base, ...s3, [name]: undefined }).storage, null, name);
+    assert.equal(loadConfig({ ...base, ...s3, [name]: '' }).storage, null, name);
+  }
+  for (const bad of ['t3.storageapi.dev', 'ftp://t3.storageapi.dev', 'nope']) {
+    assert.throws(() => loadConfig({ ...base, ...s3, S3_ENDPOINT: bad }), /S3_ENDPOINT/, bad);
+  }
+  assert.equal(loadConfig(base).photoLinkSecret, null);
+  assert.equal(loadConfig({ ...base, PHOTO_LINK_SECRET: '' }).photoLinkSecret, null);
+  assert.equal(loadConfig({ ...base, PHOTO_LINK_SECRET: 'abc' }).photoLinkSecret, 'abc');
 });
 
 test('loadConfig normalizes APP_ORIGIN to a bare origin', () => {

@@ -2,7 +2,7 @@ import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http
 import type { Db } from './db.ts';
 import type { Config } from './config.ts';
 import { createRouter, HttpError, type Ctx, type Reply, type Router } from './http/router.ts';
-import { readJson } from './http/body.ts';
+import { readJson, readRaw } from './http/body.ts';
 import { parseCookies } from './http/cookies.ts';
 
 const BODY_LIMIT = 1_000_000;
@@ -54,7 +54,8 @@ export function createApp(deps: {
     const user = await deps.resolveUser(cookies.alc_session);
     if (route.auth && !user) throw new HttpError(401, 'UNAUTHENTICATED', 'Sign in required');
 
-    const body = safe ? undefined : await readJson(req, BODY_LIMIT);
+    let body: unknown;
+    if (!safe) body = route.rawBody === undefined ? await readJson(req, BODY_LIMIT) : await readRaw(req, route.rawBody);
     send(res, await route.handler({ req, url, ip: clientIp(req), cookies, body, user }));
   }
 
