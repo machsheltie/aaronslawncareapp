@@ -1,0 +1,333 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { compileQuery, type QueryRequest } from '../src/query/compile.ts';
+import type { Schema } from '../src/query/schema.ts';
+
+const schema: Schema = {
+  columns: {
+    customers: new Set(['id', 'name', 'phone']),
+    jobs: new Set(['id', 'customer_id', 'status', 'price', 'notes']),
+    equipment: new Set(['id', 'name']),
+    maintenance_log: new Set(['id', 'equipment_id', 'notes']),
+  },
+  relations: {
+    jobs: { customers: { kind: 'one', table: 'customers', localCol: 'customer_id', foreignCol: 'id' } },
+    customers: { jobs: { kind: 'many', table: 'jobs', localCol: 'id', foreignCol: 'customer_id' } },
+    equipment: {
+      maintenance_log: { kind: 'many', table: 'maintenance_log', localCol: 'id', foreignCol: 'equipment_id' },
+    },
+    maintenance_log: { equipment: { kind: 'one', table: 'equipment', localCol: 'equipment_id', foreignCol: 'id' } },
+  },
+};
+
+const c = (q: unknown) => compileQuery(q as QueryRequest, schema);
+
+function rejects(q: unknown, status: number, code: string) {
+  assert.throws(
+    () => c(q),
+    (e: unknown) => {
+      const err = e as { status?: number; code?: string };
+      assert.equal(err.code, code, JSON.stringify(q));
+      assert.equal(err.status, status);
+      return true;
+    },
+  );
+}
+
+// Loosely typed on purpose: many tests feed malformed requests.
+const sel = (extra: Record<string, unknown> = {}) => ({ table: 'jobs', action: 'select', ...extra });
+
+test('select star with no filters', () => {
+  assert.deepEqual(c(sel()), { text: 'select t0.* from "jobs" t0', values: [], shape: 'rows' });
+});
+
+test('explicit columns are quoted and aliased', () => {
+  assert.equal(c(sel({ select: 'id, status' })).text, 'select t0."id", t0."status" from "jobs" t0');
+});
+
+test('eq filter binds the value', () => {
+  const q = c(sel({ filters: [{ col: 'status', op: 'eq', value: 'done' }] }));
+  assert.equal(q.text, 'select t0.* from "jobs" t0 where t0."status" = $1');
+  assert.deepEqual(q.values, ['done']);
+});
+
+test('comparison operators map to SQL and are ANDed', () => {
+  const ops = [
+    ['neq', '<>'],
+    ['gt', '>'],
+    ['gte', '>='],
+    ['lt', '<'],
+    ['lte', '<='],
+  ] as const;
+  const q = c(sel({ filters: ops.map(([op]) => ({ col: 'price', op, value: 5 })) }));
+  assert.equal(
+    q.text,
+    'select t0.* from "jobs" t0 where t0."price" <> $1 and t0."price" > $2 and t0."price" >= $3 and t0."price" < $4 and t0."price" <= $5',
+  );
+  assert.deepEqual(q.values, [5, 5, 5, 5, 5]);
+});
+
+test('like and ilike pass the pattern through untouched', () => {
+  const q = c(
+    sel({
+      filters: [
+        { col: 'notes', op: 'like', value: '%a_b%' },
+        { col: 'status', op: 'ilike', value: "%o'k%" },
+      ],
+    }),
+  );
+  assert.equal(q.text, 'select t0.* from "jobs" t0 where t0."notes" like $1 and t0."status" ilike $2');
+  assert.deepEqual(q.values, ['%a_b%', "%o'k%"]);
+});
+
+test('in uses = any($n); empty in is false', () => {
+  const q = c(sel({ filters: [{ col: 'status', op: 'in', value: ['a', 'b'] }] }));
+  assert.equal(q.text, 'select t0.* from "jobs" t0 where t0."status" = any($1)');
+  assert.deepEqual(q.values, [['a', 'b']]);
+  const e = c(sel({ filters: [{ col: 'status', op: 'in', value: [] }] }));
+  assert.equal(e.text, 'select t0.* from "jobs" t0 where false');
+  assert.deepEqual(e.values, []);
+});
+
+test('is null / true / false take no parameter', () => {
+  const q = c(
+    sel({
+      filters: [
+        { col: 'notes', op: 'is', value: null },
+        { col: 'status', op: 'is', value: true },
+        { col: 'price', op: 'is', value: false },
+      ],
+    }),
+  );
+  assert.equal(
+    q.text,
+    'select t0.* from "jobs" t0 where t0."notes" is null and t0."status" is true and t0."price" is false',
+  );
+  assert.deepEqual(q.values, []);
+});
+
+test('or groups and not wrap', () => {
+  const q = c(
+    sel({
+      filters: [
+        { or: [{ col: 'status', op: 'eq', value: 'a' }, { col: 'status', op: 'eq', value: 'b' }] },
+        { not: { col: 'notes', op: 'is', value: null } },
+      ],
+    }),
+  );
+  assert.equal(
+    q.text,
+    'select t0.* from "jobs" t0 where (t0."status" = $1 or t0."status" = $2) and not (t0."notes" is null)',
+  );
+  assert.deepEqual(q.values, ['a', 'b']);
+});
+
+test('many-to-one embed with columns is a json_build_object subselect', () => {
+  const q = c(sel({ select: '*, customers(name, phone)' }));
+  assert.equal(
+    q.text,
+    `select t0.*, (select json_build_object('name', t1."name", 'phone', t1."phone") from "customers" t1 where t1."id" = t0."customer_id") as "customers" from "jobs" t0`,
+  );
+});
+
+test('many-to-one embed with star uses row_to_json', () => {
+  const q = c(sel({ select: 'id, customers(*)' }));
+  assert.equal(
+    q.text,
+    `select t0."id", (select row_to_json(t1) from "customers" t1 where t1."id" = t0."customer_id") as "customers" from "jobs" t0`,
+  );
+});
+
+test('one-to-many embed is a coalesced json_agg', () => {
+  const q = c({ table: 'customers', action: 'select', select: 'name, jobs(id, status), jobs(*)' });
+  assert.equal(
+    q.text,
+    `select t0."name", coalesce((select json_agg(json_build_object('id', t1."id", 'status', t1."status")) from "jobs" t1 where t1."customer_id" = t0."id"), '[]'::json) as "jobs", ` +
+      `coalesce((select json_agg(row_to_json(t2)) from "jobs" t2 where t2."customer_id" = t0."id"), '[]'::json) as "jobs" from "customers" t0`,
+  );
+});
+
+test('order and limit', () => {
+  const q = c(
+    sel({
+      order: [
+        { col: 'status', ascending: true },
+        { col: 'price', ascending: false },
+      ],
+      limit: 10,
+      filters: [{ col: 'status', op: 'eq', value: 'x' }],
+    }),
+  );
+  assert.equal(
+    q.text,
+    'select t0.* from "jobs" t0 where t0."status" = $1 order by t0."status" asc, t0."price" desc limit $2',
+  );
+  assert.deepEqual(q.values, ['x', 10]);
+});
+
+test('single without limit adds limit 2; with limit keeps it', () => {
+  assert.equal(c(sel({ single: 'one' })).text, 'select t0.* from "jobs" t0 limit 2');
+  assert.equal(c(sel({ single: 'maybe', limit: 1 })).text, 'select t0.* from "jobs" t0 limit $1');
+});
+
+test('count exact with head', () => {
+  const q = c(sel({ count: 'exact', head: true, filters: [{ col: 'status', op: 'eq', value: 'd' }] }));
+  assert.deepEqual(q, {
+    text: 'select count(*)::int as count from "jobs" t0 where t0."status" = $1',
+    values: ['d'],
+    shape: 'count',
+  });
+});
+
+test('count without head is unsupported', () => {
+  rejects(sel({ count: 'exact' }), 400, 'UNSUPPORTED');
+});
+
+test('insert single row', () => {
+  const q = c({ table: 'customers', action: 'insert', values: { name: 'A', phone: '1' }, returning: '*' });
+  assert.deepEqual(q, {
+    text: 'insert into "customers" ("name", "phone") values ($1, $2) returning *',
+    values: ['A', '1'],
+    shape: 'rows',
+  });
+});
+
+test('insert multiple rows uses union of keys and default', () => {
+  const q = c({ table: 'customers', action: 'insert', values: [{ name: 'A' }, { phone: '2', name: 'B' }, { phone: '3' }] });
+  assert.equal(
+    q.text,
+    'insert into "customers" ("name", "phone") values ($1, default), ($2, $3), (default, $4)',
+  );
+  assert.deepEqual(q.values, ['A', 'B', '2', '3']);
+});
+
+test('insert empty object uses default values; returning columns', () => {
+  assert.equal(
+    c({ table: 'customers', action: 'insert', values: {}, returning: 'id, name' }).text,
+    'insert into "customers" default values returning "id", "name"',
+  );
+  assert.equal(c({ table: 'customers', action: 'insert', values: [{}] }).text, 'insert into "customers" default values');
+});
+
+test('insert passes object values through for jsonb', () => {
+  const obj = { a: 1 };
+  assert.deepEqual(c({ table: 'jobs', action: 'insert', values: { notes: obj } }).values, [obj]);
+});
+
+test('bad insert values', () => {
+  for (const values of [[], [1], 'x', null, undefined, [{ name: 'a' }, null], [['a']]]) {
+    rejects({ table: 'customers', action: 'insert', values }, 400, 'BAD_VALUES');
+  }
+});
+
+test('update', () => {
+  const q = c({
+    table: 'jobs',
+    action: 'update',
+    values: { status: 'done', price: 5 },
+    filters: [{ col: 'id', op: 'eq', value: 'x' }],
+    returning: 'id',
+  });
+  assert.deepEqual(q, {
+    text: 'update "jobs" t0 set "status" = $1, "price" = $2 where t0."id" = $3 returning "id"',
+    values: ['done', 5, 'x'],
+    shape: 'rows',
+  });
+});
+
+test('bad update values', () => {
+  for (const values of [{}, [{ status: 'a' }], null, 'x']) {
+    rejects({ table: 'jobs', action: 'update', values, filters: [{ col: 'id', op: 'eq', value: 1 }] }, 400, 'BAD_VALUES');
+  }
+});
+
+test('delete', () => {
+  const q = c({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'in', value: ['a'] }] });
+  assert.deepEqual(q, { text: 'delete from "jobs" t0 where t0."id" = any($1)', values: [['a']], shape: 'rows' });
+});
+
+test('update and delete without filters are rejected', () => {
+  rejects({ table: 'jobs', action: 'update', values: { status: 'x' } }, 400, 'MISSING_FILTER');
+  rejects({ table: 'jobs', action: 'update', values: { status: 'x' }, filters: [] }, 400, 'MISSING_FILTER');
+  rejects({ table: 'jobs', action: 'delete' }, 400, 'MISSING_FILTER');
+  rejects({ table: 'jobs', action: 'delete', filters: [] }, 400, 'MISSING_FILTER');
+});
+
+test('returning with embeds is unsupported', () => {
+  rejects({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 1 }], returning: '*, customers(name)' }, 400, 'UNSUPPORTED');
+});
+
+test('select is ignored on mutations; empty filters/order and head:false are tolerated', () => {
+  const q = c({ table: 'customers', action: 'insert', values: { name: 'a' }, select: 'nope(x)', filters: [], order: [], head: false });
+  assert.equal(q.text, 'insert into "customers" ("name") values ($1)');
+});
+
+test('select-only options are unsupported on mutations', () => {
+  const m = { table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 1 }] };
+  for (const extra of [{ limit: 1 }, { order: [{ col: 'id', ascending: true }] }, { count: 'exact' }, { head: true }, { single: 'one' }]) {
+    rejects({ ...m, ...extra }, 400, 'UNSUPPORTED');
+  }
+  rejects({ table: 'customers', action: 'insert', values: { name: 'a' }, filters: [{ col: 'id', op: 'eq', value: 1 }] }, 400, 'UNSUPPORTED');
+  rejects({ table: 'jobs', action: 'select', returning: '*' }, 400, 'UNSUPPORTED');
+});
+
+test('unknown tables, including prototype keys and auth tables', () => {
+  for (const table of ['app_users', 'sessions', 'nope', 'constructor', '__proto__', 'toString', 'Jobs', 'jobs"']) {
+    rejects({ table, action: 'select' }, 400, 'UNKNOWN_TABLE');
+  }
+});
+
+test('unknown columns everywhere', () => {
+  rejects(sel({ select: 'id, secret' }), 400, 'UNKNOWN_COLUMN');
+  rejects(sel({ select: '*, customers(secret)' }), 400, 'UNKNOWN_COLUMN');
+  rejects(sel({ filters: [{ col: 'secret', op: 'eq', value: 1 }] }), 400, 'UNKNOWN_COLUMN');
+  rejects(sel({ filters: [{ col: 'id"; drop table jobs; --', op: 'eq', value: 1 }] }), 400, 'UNKNOWN_COLUMN');
+  rejects(sel({ filters: [{ or: [{ col: 'secret', op: 'eq', value: 1 }] }] }), 400, 'UNKNOWN_COLUMN');
+  rejects(sel({ order: [{ col: 'secret', ascending: true }] }), 400, 'UNKNOWN_COLUMN');
+  rejects({ table: 'jobs', action: 'insert', values: { secret: 1 } }, 400, 'UNKNOWN_COLUMN');
+  rejects({ table: 'jobs', action: 'insert', values: { 'status" = 1; --': 1 } }, 400, 'UNKNOWN_COLUMN');
+  rejects({ table: 'jobs', action: 'update', values: { constructor: 1 }, filters: [{ col: 'id', op: 'eq', value: 1 }] }, 400, 'UNKNOWN_COLUMN');
+  rejects({ table: 'jobs', action: 'insert', values: { status: 'a' }, returning: 'secret' }, 400, 'UNKNOWN_COLUMN');
+});
+
+test('unknown relations, including prototype keys', () => {
+  for (const rel of ['equipment', 'constructor', '__proto__', 'nope']) {
+    rejects(sel({ select: `*, ${rel}(id)` }), 400, 'UNKNOWN_RELATION');
+  }
+});
+
+test('bad filters', () => {
+  const bad: unknown[] = [
+    { col: 'status', op: 'regex', value: 'x' },
+    { col: 'status', op: 'eq' },
+    { col: 'status', op: 'eq', value: null },
+    { col: 'status', op: 'eq', value: { a: 1 } },
+    { col: 'status', op: 'is', value: 'null' },
+    { col: 'status', op: 'in', value: 'a' },
+    { col: 'status', op: 'in', value: [{}] },
+    { or: [] },
+    { or: 'x' },
+    { not: null },
+    { col: 1, op: 'eq', value: 1 },
+    null,
+    'status=eq.x',
+  ];
+  for (const f of bad) rejects(sel({ filters: [f] }), 400, 'BAD_FILTER');
+  rejects(sel({ filters: 'x' }), 400, 'BAD_FILTER');
+  let deep: unknown = { col: 'status', op: 'eq', value: 'x' };
+  for (let i = 0; i < 100; i++) deep = { not: deep };
+  rejects(sel({ filters: [deep] }), 400, 'BAD_FILTER');
+});
+
+test('bad limits', () => {
+  for (const limit of [0, 1001, 1.5, -1, '10', null]) rejects(sel({ limit }), 400, 'BAD_LIMIT');
+  assert.equal(c(sel({ limit: 1000 })).values[0], 1000);
+});
+
+test('bad requests', () => {
+  rejects({ table: 'jobs', action: 'upsert' }, 400, 'BAD_REQUEST');
+  rejects({ table: 1, action: 'select' }, 400, 'BAD_REQUEST');
+  rejects(sel({ select: 5 }), 400, 'BAD_REQUEST');
+  rejects(sel({ order: [{ col: 'id', ascending: 'yes' }] }), 400, 'BAD_REQUEST');
+  rejects(sel({ select: 'a(' }), 400, 'BAD_SELECT');
+});

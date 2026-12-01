@@ -1,0 +1,50 @@
+import type { Db } from '../db.ts';
+import { HttpError, type Router } from '../http/router.ts';
+import { compileQuery, type QueryRequest } from './compile.ts';
+import type { Schema } from './schema.ts';
+
+const SQLSTATE = /^[0-9A-Z]{5}$/;
+
+// Errors raised by Postgres (pg or PGlite) carry a 5-character SQLSTATE and a severity.
+function isPgError(e: unknown): e is { code: string; message: string } {
+  if (!(e instanceof Error)) return false;
+  const { code, severity } = e as { code?: unknown; severity?: unknown };
+  return typeof code === 'string' && SQLSTATE.test(code) && typeof severity === 'string';
+}
+
+export function registerQueryRoutes(r: Router, deps: { db: Db; schema: Schema }): void {
+  r.add(
+    'POST',
+    '/api/query',
+    async (ctx) => {
+      const body = ctx.body;
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        throw new HttpError(400, 'BAD_REQUEST', 'Body must be a query object');
+      }
+      const q = body as QueryRequest;
+      const compiled = compileQuery(q, deps.schema);
+
+      let rows: Record<string, unknown>[];
+      try {
+        ({ rows } = await deps.db.query(compiled.text, compiled.values));
+      } catch (e) {
+        // Only the SQLSTATE and Postgres's own message go back: never SQL text or a stack.
+        if (isPgError(e)) throw new HttpError(400, e.code, e.message);
+        throw e;
+      }
+
+      if (compiled.shape === 'count') return { status: 200, json: { data: null, count: rows[0]?.count ?? 0 } };
+      if (q.action !== 'select' && q.returning === undefined) return { status: 200, json: { data: null } };
+      if (q.single === undefined) return { status: 200, json: { data: rows } };
+
+      if (rows.length === 1) return { status: 200, json: { data: rows[0] } };
+      if (rows.length === 0 && q.single === 'maybe') return { status: 200, json: { data: null } };
+      throw new HttpError(
+        406,
+        'PGRST116',
+        `JSON object requested, multiple (or no) rows returned (${rows.length > 1 ? 'more than 1' : '0'} rows)`,
+      );
+    },
+    { auth: true },
+  );
+}

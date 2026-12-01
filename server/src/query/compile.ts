@@ -1,0 +1,250 @@
+import { HttpError } from '../http/router.ts';
+import { parseSelect } from './parseSelect.ts';
+import type { Schema } from './schema.ts';
+
+export type Filter =
+  | { col: string; op: 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte' | 'like' | 'ilike'; value: string | number | boolean }
+  | { col: string; op: 'is'; value: null | boolean }
+  | { col: string; op: 'in'; value: (string | number)[] }
+  | { not: Filter }
+  | { or: Filter[] };
+
+export type QueryRequest = {
+  table: string;
+  action: 'select' | 'insert' | 'update' | 'delete';
+  select?: string;
+  filters?: Filter[];
+  order?: { col: string; ascending: boolean }[];
+  limit?: number;
+  single?: 'one' | 'maybe';
+  count?: 'exact';
+  head?: boolean;
+  values?: Record<string, unknown> | Record<string, unknown>[];
+  returning?: string;
+};
+
+export type CompiledQuery = { text: string; values: unknown[]; shape: 'rows' | 'count' };
+
+// Identifiers reach SQL only after an exact allow-list match AND this pattern,
+// so wrapping in double quotes (and using them as string-literal keys) can never break out.
+const IDENT = /^[a-z_][a-z0-9_]*$/;
+const MAX_FILTER_DEPTH = 16;
+
+const BINARY_OPS: Record<string, string> = {
+  eq: '=',
+  neq: '<>',
+  gt: '>',
+  gte: '>=',
+  lt: '<',
+  lte: '<=',
+  like: 'like',
+  ilike: 'ilike',
+};
+
+const fail = (code: string, message: string): never => {
+  throw new HttpError(400, code, message);
+};
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const own = <T>(rec: Record<string, T> | undefined, key: string): T | undefined =>
+  rec !== undefined && Object.hasOwn(rec, key) ? rec[key] : undefined;
+
+// Returns the quoted identifier for an allow-listed column of `table`.
+function col(schema: Schema, table: string, name: unknown): string {
+  if (typeof name !== 'string') return fail('BAD_REQUEST', 'column name must be a string');
+  const cols = own(schema.columns, table);
+  if (!cols || !cols.has(name) || !IDENT.test(name)) return fail('UNKNOWN_COLUMN', `unknown column ${table}.${name}`);
+  return `"${name}"`;
+}
+
+function tableIdent(schema: Schema, table: unknown): string {
+  if (typeof table !== 'string') return fail('BAD_REQUEST', 'table must be a string');
+  if (!own(schema.columns, table) || !IDENT.test(table)) return fail('UNKNOWN_TABLE', `unknown table ${table}`);
+  return `"${table}"`;
+}
+
+const isScalar = (v: unknown) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+
+class Params {
+  values: unknown[] = [];
+  add(v: unknown): string {
+    this.values.push(v);
+    return `$${this.values.length}`;
+  }
+}
+
+function compileFilter(f: unknown, schema: Schema, table: string, p: Params, depth: number): string {
+  if (depth > MAX_FILTER_DEPTH) return fail('BAD_FILTER', 'filter nesting too deep');
+  if (!isObject(f)) return fail('BAD_FILTER', 'filter must be an object');
+  if (Object.hasOwn(f, 'not')) return `not (${compileFilter(f.not, schema, table, p, depth + 1)})`;
+  if (Object.hasOwn(f, 'or')) {
+    if (!Array.isArray(f.or) || f.or.length === 0) return fail('BAD_FILTER', 'or needs a non-empty array');
+    return `(${f.or.map((g) => compileFilter(g, schema, table, p, depth + 1)).join(' or ')})`;
+  }
+  if (typeof f.col !== 'string' || typeof f.op !== 'string') return fail('BAD_FILTER', 'filter needs col and op');
+  const ref = 't0.' + col(schema, table, f.col);
+  const { op, value } = f;
+  if (op === 'is') {
+    if (value === null) return `${ref} is null`;
+    if (value === true) return `${ref} is true`;
+    if (value === false) return `${ref} is false`;
+    return fail('BAD_FILTER', 'is takes null, true or false');
+  }
+  if (op === 'in') {
+    if (!Array.isArray(value) || !value.every((v) => typeof v === 'string' || typeof v === 'number')) {
+      return fail('BAD_FILTER', 'in takes an array of strings or numbers');
+    }
+    return value.length === 0 ? 'false' : `${ref} = any(${p.add(value)})`;
+  }
+  const sqlOp = own(BINARY_OPS, op);
+  if (sqlOp === undefined) return fail('BAD_FILTER', `unknown operator ${op}`);
+  if (!isScalar(value)) return fail('BAD_FILTER', `${op} takes a string, number or boolean`);
+  return `${ref} ${sqlOp} ${p.add(value)}`;
+}
+
+function compileWhere(filters: unknown, schema: Schema, table: string, p: Params): string {
+  if (filters === undefined) return '';
+  if (!Array.isArray(filters)) return fail('BAD_FILTER', 'filters must be an array');
+  if (filters.length === 0) return '';
+  return ' where ' + filters.map((f) => compileFilter(f, schema, table, p, 0)).join(' and ');
+}
+
+// A JSON value for one embedded row: row_to_json for '*', json_build_object for listed columns.
+function rowJson(schema: Schema, table: string, alias: string, cols: '*' | string[]): string {
+  if (cols === '*') return `row_to_json(${alias})`;
+  const pairs = cols.map((c) => {
+    const q = col(schema, table, c);
+    return `'${c}', ${alias}.${q}`; // c passed the allow-list and IDENT, so it is a safe literal
+  });
+  return `json_build_object(${pairs.join(', ')})`;
+}
+
+function compileSelect(q: Record<string, unknown>, schema: Schema, table: string, p: Params): CompiledQuery {
+  const t = tableIdent(schema, table);
+  if (q.values !== undefined || q.returning !== undefined) fail('UNSUPPORTED', 'values/returning are for mutations');
+  if (q.limit !== undefined && (!Number.isInteger(q.limit) || (q.limit as number) < 1 || (q.limit as number) > 1000)) {
+    fail('BAD_LIMIT', 'limit must be an integer from 1 to 1000');
+  }
+  if (q.single !== undefined && q.single !== 'one' && q.single !== 'maybe') fail('BAD_REQUEST', 'bad single');
+  if (q.head !== undefined && q.head !== true && q.head !== false) fail('BAD_REQUEST', 'bad head');
+
+  if (q.count !== undefined || q.head === true) {
+    if (q.count !== 'exact' || q.head !== true || q.single !== undefined) {
+      fail('UNSUPPORTED', "count is only supported as count:'exact' with head:true");
+    }
+    const where = compileWhere(q.filters, schema, table, p);
+    return { text: `select count(*)::int as count from ${t} t0${where}`, values: p.values, shape: 'count' };
+  }
+
+  if (q.select !== undefined && typeof q.select !== 'string') fail('BAD_REQUEST', 'select must be a string');
+  const node = parseSelect((q.select as string | undefined) ?? '*');
+  const list: string[] = [];
+  if (node.cols === '*') list.push('t0.*');
+  else for (const c of node.cols) list.push(`t0.${col(schema, table, c)}`);
+
+  node.embeds.forEach((e, i) => {
+    const rel = own(own(schema.relations, table), e.rel);
+    if (!rel) return fail('UNKNOWN_RELATION', `unknown relation ${table}.${e.rel}`);
+    const a = `t${i + 1}`;
+    const rt = tableIdent(schema, rel.table);
+    const on = `${a}.${col(schema, rel.table, rel.foreignCol)} = t0.${col(schema, table, rel.localCol)}`;
+    const json = rowJson(schema, rel.table, a, e.cols);
+    const sub =
+      rel.kind === 'one'
+        ? `(select ${json} from ${rt} ${a} where ${on})`
+        : `coalesce((select json_agg(${json}) from ${rt} ${a} where ${on}), '[]'::json)`;
+    list.push(`${sub} as ${rt}`);
+  });
+
+  let text = `select ${list.join(', ')} from ${t} t0` + compileWhere(q.filters, schema, table, p);
+
+  if (q.order !== undefined) {
+    if (!Array.isArray(q.order)) fail('BAD_REQUEST', 'order must be an array');
+    const parts = (q.order as unknown[]).map((o) => {
+      if (!isObject(o) || typeof o.ascending !== 'boolean') return fail('BAD_REQUEST', 'order needs col and ascending');
+      return `t0.${col(schema, table, o.col)} ${o.ascending ? 'asc' : 'desc'}`;
+    });
+    if (parts.length) text += ` order by ${parts.join(', ')}`;
+  }
+  if (q.limit !== undefined) text += ` limit ${p.add(q.limit)}`;
+  else if (q.single !== undefined) text += ' limit 2';
+  return { text, values: p.values, shape: 'rows' };
+}
+
+function compileReturning(q: Record<string, unknown>, schema: Schema, table: string): string {
+  if (q.returning === undefined) {
+    if (q.single !== undefined) fail('UNSUPPORTED', 'single on a mutation needs returning');
+    return '';
+  }
+  if (typeof q.returning !== 'string') return fail('BAD_REQUEST', 'returning must be a string');
+  if (q.single !== undefined && q.single !== 'one' && q.single !== 'maybe') fail('BAD_REQUEST', 'bad single');
+  const node = parseSelect(q.returning);
+  if (node.embeds.length) fail('UNSUPPORTED', 'embeds are not supported in returning');
+  if (node.cols === '*') return ' returning *';
+  return ' returning ' + node.cols.map((c) => col(schema, table, c)).join(', ');
+}
+
+function compileMutation(q: Record<string, unknown>, schema: Schema, table: string, p: Params): CompiledQuery {
+  const t = tableIdent(schema, table);
+  // Absent, empty arrays and head:false are tolerated so a client builder can always send them.
+  const given = (v: unknown) => v !== undefined && v !== false && !(Array.isArray(v) && v.length === 0);
+  for (const k of ['order', 'limit', 'count', 'head'] as const) {
+    if (given(q[k])) fail('UNSUPPORTED', `${k} is only supported on select`);
+  }
+  // `select` is ignored on mutations: `returning` says which columns come back.
+  if (q.action === 'insert') {
+    if (given(q.filters)) fail('UNSUPPORTED', 'insert does not take filters');
+    const rows = Array.isArray(q.values) ? q.values : [q.values];
+    if (rows.length === 0 || !rows.every(isObject)) fail('BAD_VALUES', 'values must be an object or a non-empty array of objects');
+    const keys: string[] = [];
+    for (const r of rows as Record<string, unknown>[]) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
+    const quoted = keys.map((k) => col(schema, table, k));
+    const returning = compileReturning(q, schema, table);
+    if (keys.length === 0) {
+      if (rows.length > 1) fail('BAD_VALUES', 'multiple empty rows are not supported');
+      return { text: `insert into ${t} default values${returning}`, values: p.values, shape: 'rows' };
+    }
+    const tuples = (rows as Record<string, unknown>[]).map(
+      (r) => `(${keys.map((k) => (Object.hasOwn(r, k) ? p.add(r[k]) : 'default')).join(', ')})`,
+    );
+    return {
+      text: `insert into ${t} (${quoted.join(', ')}) values ${tuples.join(', ')}${returning}`,
+      values: p.values,
+      shape: 'rows',
+    };
+  }
+
+  const hasFilters = Array.isArray(q.filters) && q.filters.length > 0;
+  if (q.action === 'update') {
+    if (!isObject(q.values) || Object.keys(q.values).length === 0) fail('BAD_VALUES', 'update needs one non-empty object');
+    const values = q.values as Record<string, unknown>;
+    const sets = Object.keys(values).map((k) => `${col(schema, table, k)} = ${p.add(values[k])}`);
+    if (!hasFilters) fail('MISSING_FILTER', 'update requires at least one filter');
+    const where = compileWhere(q.filters, schema, table, p);
+    return { text: `update ${t} t0 set ${sets.join(', ')}${where}${compileReturning(q, schema, table)}`, values: p.values, shape: 'rows' };
+  }
+
+  if (q.values !== undefined) fail('UNSUPPORTED', 'delete does not take values');
+  if (!hasFilters) fail('MISSING_FILTER', 'delete requires at least one filter');
+  const where = compileWhere(q.filters, schema, table, p);
+  return { text: `delete from ${t} t0${where}${compileReturning(q, schema, table)}`, values: p.values, shape: 'rows' };
+}
+
+export function compileQuery(q: QueryRequest, schema: Schema): CompiledQuery {
+  const req = q as unknown as Record<string, unknown>;
+  if (!isObject(req)) return fail('BAD_REQUEST', 'query must be an object');
+  if (typeof req.table !== 'string') return fail('BAD_REQUEST', 'table must be a string');
+  const p = new Params();
+  switch (req.action) {
+    case 'select':
+      return compileSelect(req, schema, req.table, p);
+    case 'insert':
+    case 'update':
+    case 'delete':
+      return compileMutation(req, schema, req.table, p);
+    default:
+      return fail('BAD_REQUEST', 'action must be select, insert, update or delete');
+  }
+}
