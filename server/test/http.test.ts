@@ -1,0 +1,157 @@
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { createApp } from '../src/app.ts';
+import { HttpError } from '../src/http/router.ts';
+import { sessionCookie, clearSessionCookie, parseCookies } from '../src/http/cookies.ts';
+import { loadConfig } from '../src/config.ts';
+import type { Db } from '../src/db.ts';
+
+const ORIGIN = 'https://app.example';
+const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true };
+const db: Db = { query: async () => ({ rows: [] }) };
+const servers: http.Server[] = [];
+
+async function start(resolveUser = async (_t: string | undefined) => null as { id: string; email: string } | null) {
+  const app = createApp({
+    db,
+    config,
+    resolveUser,
+    routes: (r) => {
+      r.add('POST', '/api/echo', async (ctx) => ({ status: 200, json: { body: ctx.body, ip: ctx.ip } }));
+      r.add('GET', '/api/private', async (ctx) => ({ status: 200, json: { user: ctx.user } }), { auth: true });
+      r.add('GET', '/api/boom', async () => {
+        throw new Error('secret stack detail');
+      });
+      r.add('GET', '/api/teapot', async () => {
+        throw new HttpError(418, 'TEAPOT', 'short and stout');
+      });
+    },
+  });
+  const server = http.createServer(app);
+  servers.push(server);
+  await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+after(async () => {
+  for (const s of servers) {
+    s.closeAllConnections();
+    await new Promise((res) => s.close(res));
+  }
+});
+
+const post = (base: string, path: string, body: string, origin?: string) =>
+  fetch(base + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(origin ? { origin } : {}) },
+    body,
+  });
+
+test('GET /api/health is ok with JSON and no-store headers', async () => {
+  const base = await start();
+  const res = await fetch(base + '/api/health');
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true });
+  assert.match(res.headers.get('content-type') ?? '', /application\/json/);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+});
+
+test('unknown path is 404 NOT_FOUND', async () => {
+  const base = await start();
+  const res = await fetch(base + '/nope');
+  assert.equal(res.status, 404);
+  assert.equal(((await res.json()) as any).error.code, 'NOT_FOUND');
+});
+
+test('POST without or with wrong Origin is 403 BAD_ORIGIN', async () => {
+  const base = await start();
+  for (const origin of [undefined, 'https://evil.example']) {
+    const res = await post(base, '/api/echo', '{}', origin);
+    assert.equal(res.status, 403);
+    assert.equal(((await res.json()) as any).error.code, 'BAD_ORIGIN');
+  }
+});
+
+test('POST with matching Origin reaches handler and uses leftmost X-Forwarded-For', async () => {
+  const base = await start();
+  const res = await fetch(base + '/api/echo', {
+    method: 'POST',
+    headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-forwarded-for': '1.2.3.4, 5.6.7.8' },
+    body: '{"a":1}',
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { body: { a: 1 }, ip: '1.2.3.4' });
+});
+
+test('oversized body is 413', async () => {
+  const base = await start();
+  const res = await post(base, '/api/echo', 'x'.repeat(1_000_001), ORIGIN);
+  assert.equal(res.status, 413);
+});
+
+test('malformed JSON is 400 BAD_JSON', async () => {
+  const base = await start();
+  const res = await post(base, '/api/echo', '{nope', ORIGIN);
+  assert.equal(res.status, 400);
+  assert.equal(((await res.json()) as any).error.code, 'BAD_JSON');
+});
+
+test('auth route without cookie is 401; with cookie resolves user', async () => {
+  const seen: (string | undefined)[] = [];
+  const base = await start(async (t) => {
+    seen.push(t);
+    return t === 'good' ? { id: 'u1', email: 'a@b.c' } : null;
+  });
+  const anon = await fetch(base + '/api/private');
+  assert.equal(anon.status, 401);
+  assert.equal(((await anon.json()) as any).error.code, 'UNAUTHENTICATED');
+  const bad = await fetch(base + '/api/private', { headers: { cookie: 'alc_session=bad' } });
+  assert.equal(bad.status, 401);
+  const ok = await fetch(base + '/api/private', { headers: { cookie: 'alc_session=good' } });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), { user: { id: 'u1', email: 'a@b.c' } });
+  assert.deepEqual(seen, [undefined, 'bad', 'good']);
+});
+
+test('plain Error is 500 INTERNAL without stack; HttpError keeps status', async () => {
+  const base = await start();
+  const logged: unknown[][] = [];
+  const origError = console.error;
+  console.error = (...a: unknown[]) => void logged.push(a);
+  const res = await fetch(base + '/api/boom').finally(() => {
+    console.error = origError;
+  });
+  assert.equal(logged.length, 1);
+  assert.equal(res.status, 500);
+  const text = await res.text();
+  assert.equal(JSON.parse(text).error.code, 'INTERNAL');
+  assert.ok(!text.includes('secret stack detail'));
+  assert.ok(!text.includes('at '));
+  const t = await fetch(base + '/api/teapot');
+  assert.equal(t.status, 418);
+  assert.deepEqual(await t.json(), { error: { code: 'TEAPOT', message: 'short and stout' } });
+});
+
+test('cookie helpers', () => {
+  const c = sessionCookie('abc', true);
+  for (const part of ['alc_session=abc', 'HttpOnly', 'Secure', 'SameSite=Strict', 'Path=/', 'Max-Age=2592000']) {
+    assert.ok(c.includes(part), part);
+  }
+  assert.ok(!sessionCookie('abc', false).includes('Secure'));
+  assert.ok(clearSessionCookie(true).includes('Max-Age=0'));
+  assert.deepEqual(parseCookies('a=1; alc_session=x%20y; bad'), { a: '1', alc_session: 'x y' });
+  assert.deepEqual(parseCookies(undefined), {});
+});
+
+test('loadConfig', () => {
+  assert.throws(() => loadConfig({ APP_ORIGIN: 'x' }));
+  assert.throws(() => loadConfig({ DATABASE_URL: 'x' }));
+  assert.deepEqual(loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: 'o' }), {
+    databaseUrl: 'd', appOrigin: 'o', port: 3000, cookieSecure: true,
+  });
+  const c = loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: 'o', PORT: '8080', COOKIE_SECURE: 'false' });
+  assert.equal(c.port, 8080);
+  assert.equal(c.cookieSecure, false);
+});
