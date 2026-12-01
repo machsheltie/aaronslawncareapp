@@ -94,7 +94,7 @@ type JobData = {
   due_days?: number;
 };
 
-type PaymentIntentObject = { amount: number; metadata?: Metadata; payment_method_types?: string[] };
+type PaymentIntentObject = { id?: string; amount: number; metadata?: Metadata; payment_method_types?: string[] };
 type CheckoutSessionObject = { metadata?: Metadata | null; payment_status?: string; amount_total?: number | null };
 type InvoiceObject = {
   id?: string;
@@ -144,6 +144,8 @@ export function registerStripeRoutes(
         const invoice = rows[0];
         if (!invoice) return fail(404, 'Invoice not found');
         if (invoice.payment_status === 'paid') return fail(400, 'Invoice already paid');
+        // An ACH debit can sit in processing for days; a second intent would charge twice.
+        if (invoice.payment_status === 'processing') return fail(409, 'A payment for this invoice is already processing');
 
         const amount = Math.round(Number(invoice.total) * 100); // cents
         const methodType = (paymentMethodType || 'card') as string;
@@ -440,13 +442,27 @@ export function registerStripeRoutes(
 
   // ---------- webhook ----------
 
-  const markInvoice = (id: string, set: Record<string, unknown>) => {
+  // guard (payment_intent.* events): only touch the invoice when it holds no intent yet or this
+  // one, so an old or abandoned intent's events cannot change it; with notPaid, a late or
+  // reordered event cannot pull a paid invoice back. Checked in the UPDATE itself, not read first.
+  type Guard = { paymentIntentId: string | null; notPaid: boolean };
+  const markInvoice = (id: string, set: Record<string, unknown>, guard?: Guard) => {
     const keys = Object.keys(set);
-    return db.query(
-      `update invoices set ${keys.map((k, i) => `${k} = $${i + 2}`).join(', ')} where id = $1`,
-      [id, ...keys.map((k) => set[k])],
-    );
+    const params: unknown[] = [id, ...keys.map((k) => set[k])];
+    let where = 'id = $1';
+    if (guard) {
+      params.push(guard.paymentIntentId);
+      where += ` and (stripe_payment_intent_id is null or stripe_payment_intent_id = $${params.length})`;
+      if (guard.notPaid) where += ` and payment_status <> 'paid'`;
+    }
+    return db.query(`update invoices set ${keys.map((k, i) => `${k} = $${i + 2}`).join(', ')} where ${where}`, params);
   };
+
+  async function onPaymentIntent(pi: PaymentIntentObject, set: Record<string, unknown>, notPaid: boolean): Promise<void> {
+    const invoiceId = pi.metadata?.invoiceId;
+    if (!isUuid(invoiceId)) return;
+    await markInvoice(invoiceId, set, { paymentIntentId: pi.id ?? null, notPaid });
+  }
 
   async function onInvoicePaid(stripe: StripeLike, inv: InvoiceObject): Promise<void> {
     const appInvoiceId = inv.metadata?.app_invoice_id;
@@ -502,32 +518,29 @@ export function registerStripeRoutes(
     switch (event.type) {
       case 'payment_intent.succeeded': {
         const pi = object as PaymentIntentObject;
-        const invoiceId = pi.metadata?.invoiceId;
-        if (isUuid(invoiceId)) {
-          await markInvoice(invoiceId, {
+        await onPaymentIntent(
+          pi,
+          {
             payment_status: 'paid',
             stripe_payment_status: 'succeeded',
             paid_at: new Date().toISOString(),
             amount_paid: pi.amount / 100,
             payment_method: pi.payment_method_types?.[0] === 'us_bank_account' ? 'ach' : 'credit_card',
-          });
-        }
+          },
+          false,
+        );
         break;
       }
-      case 'payment_intent.processing': {
-        const invoiceId = (object as PaymentIntentObject).metadata?.invoiceId;
-        if (isUuid(invoiceId)) {
-          await markInvoice(invoiceId, { payment_status: 'processing', stripe_payment_status: 'processing' });
-        }
+      case 'payment_intent.processing':
+        await onPaymentIntent(
+          object as PaymentIntentObject,
+          { payment_status: 'processing', stripe_payment_status: 'processing' },
+          true,
+        );
         break;
-      }
-      case 'payment_intent.payment_failed': {
-        const invoiceId = (object as PaymentIntentObject).metadata?.invoiceId;
-        if (isUuid(invoiceId)) {
-          await markInvoice(invoiceId, { payment_status: 'failed', stripe_payment_status: 'failed' });
-        }
+      case 'payment_intent.payment_failed':
+        await onPaymentIntent(object as PaymentIntentObject, { payment_status: 'failed', stripe_payment_status: 'failed' }, true);
         break;
-      }
       case 'checkout.session.completed': {
         const session = object as CheckoutSessionObject;
         const invoiceId = session.metadata?.invoiceId;

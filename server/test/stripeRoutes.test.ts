@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import Stripe from 'stripe';
 import { createApp } from '../src/app.ts';
 import type { Config } from '../src/config.ts';
+import type { Db } from '../src/db.ts';
 import { hashPassword } from '../src/auth/passwords.ts';
 import { getSessionUser } from '../src/auth/sessions.ts';
 import { registerAuthRoutes } from '../src/auth/routes.ts';
@@ -98,7 +99,9 @@ async function listen(server: http.Server): Promise<string> {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-async function setup(opts: { stripe?: boolean; webhookSecret?: boolean; photoSecret?: boolean } = {}) {
+async function setup(
+  opts: { stripe?: boolean; webhookSecret?: boolean; photoSecret?: boolean; failInvoiceUpdates?: boolean } = {},
+) {
   const fake = fakeStripe();
   const config: Config = {
     databaseUrl: 'x',
@@ -116,6 +119,15 @@ async function setup(opts: { stripe?: boolean; webhookSecret?: boolean; photoSec
   const db = await createTestDb({ business: true });
   dbs.push(db);
   await db.query('insert into app_users (email, password_hash) values ($1, $2)', [EMAIL, await hashPassword(PASSWORD)]);
+  // The routes' view of the DB; failInvoiceUpdates makes every invoice UPDATE throw.
+  const routeDb: Db = opts.failInvoiceUpdates
+    ? {
+        async query<R>(text: string, params?: unknown[]) {
+          if (/^\s*update invoices/i.test(text)) throw new Error('connection terminated unexpectedly');
+          return db.query<R>(text, params);
+        },
+      }
+    : db;
   const base = await listen(
     http.createServer(
       createApp({
@@ -124,7 +136,7 @@ async function setup(opts: { stripe?: boolean; webhookSecret?: boolean; photoSec
         resolveUser: (token) => getSessionUser(db, token, new Date()),
         routes: (r) => {
           registerAuthRoutes(r, { db, config });
-          registerStripeRoutes(r, { db, config, stripe: opts.stripe === false ? null : fake.stripe, publicOrigin: ORIGIN });
+          registerStripeRoutes(r, { db: routeDb, config, stripe: opts.stripe === false ? null : fake.stripe, publicOrigin: ORIGIN });
         },
       }),
     ),
@@ -270,6 +282,17 @@ test('create-payment-intent errors: paid 400, missing id 400, unknown 404, Strip
   logged.mock.restore();
   assert.deepEqual(failed, { status: 500, json: { error: 'Your card was declined.' } });
   assert.equal((await invoiceRow(db, unpaid)).stripe_payment_intent_id, null);
+});
+
+test('create-payment-intent refuses 409 while a payment is processing', async () => {
+  const { db, fake, payIntent } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { payment_status: 'processing' });
+  assert.deepEqual(await payIntent({ invoiceId: invoice, paymentMethodType: 'us_bank_account' }), {
+    status: 409,
+    json: { error: 'A payment for this invoice is already processing' },
+  });
+  assert.equal(fake.calls.length, 0);
+  assert.equal((await invoiceRow(db, invoice)).payment_status, 'processing');
 });
 
 // ---------- send-invoice ----------
@@ -606,6 +629,66 @@ test('webhook processing, payment_failed, checkout.session.completed, unknown an
   assert.equal((await signedWebhook(piEvent('payment_intent.succeeded', undefined))).status, 200);
   assert.equal((await signedWebhook(piEvent('payment_intent.succeeded', 'not-a-uuid'))).status, 200);
   assert.equal((await invoiceRow(db, d)).payment_status, 'unpaid');
+});
+
+test('webhook: a late processing or failed event never pulls a paid invoice back', async () => {
+  const { db, signedWebhook } = await setup();
+  const customer = await insertCustomer(db);
+  // Stored intent (the create-payment-intent flow) and no stored intent (e.g. legacy rows).
+  const stored = await insertInvoice(db, customer);
+  await db.query(`update invoices set stripe_payment_intent_id = 'pi_test_1' where id = $1`, [stored]);
+  const legacy = await insertInvoice(db, customer);
+
+  for (const invoice of [stored, legacy]) {
+    await signedWebhook(piEvent('payment_intent.processing', invoice));
+    assert.equal((await invoiceRow(db, invoice)).payment_status, 'processing');
+    await signedWebhook(piEvent('payment_intent.succeeded', invoice));
+    const paid = await invoiceRow(db, invoice);
+    assert.equal(paid.payment_status, 'paid');
+    for (const type of ['payment_intent.processing', 'payment_intent.payment_failed']) {
+      assert.deepEqual(await signedWebhook(piEvent(type, invoice)), { status: 200, json: { received: true } }, type);
+      const row = await invoiceRow(db, invoice);
+      assert.equal(row.payment_status, 'paid', type);
+      assert.equal(row.stripe_payment_status, 'succeeded', type);
+      assert.equal(row.paid_at.getTime(), paid.paid_at.getTime(), type);
+    }
+  }
+});
+
+test("webhook: another PaymentIntent's events do not change the invoice", async () => {
+  const { db, signedWebhook } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db));
+  await db.query(`update invoices set stripe_payment_intent_id = 'pi_new' where id = $1`, [invoice]);
+
+  for (const type of ['payment_intent.payment_failed', 'payment_intent.processing', 'payment_intent.succeeded']) {
+    assert.equal((await signedWebhook(piEvent(type, invoice, { id: 'pi_old' }))).status, 200, type);
+    const row = await invoiceRow(db, invoice);
+    assert.equal(row.payment_status, 'unpaid', type);
+    assert.equal(row.stripe_payment_status, null, type);
+    assert.equal(row.stripe_payment_intent_id, 'pi_new', type);
+  }
+  await signedWebhook(piEvent('payment_intent.payment_failed', invoice, { id: 'pi_new' }));
+  assert.equal((await invoiceRow(db, invoice)).payment_status, 'failed');
+});
+
+test('webhook: a failed DB write is 500 so Stripe retries, logged without body or secrets', async () => {
+  const { db, signedWebhook } = await setup({ failInvoiceUpdates: true });
+  const invoice = await insertInvoice(db, await insertCustomer(db));
+  const event = piEvent('payment_intent.succeeded', invoice, { description: 'PRIVATE-BODY-MARKER' });
+  const logged = mock.method(console, 'error', () => {});
+  const res = await signedWebhook(event);
+  logged.mock.restore();
+  assert.equal(res.status, 500);
+  assert.deepEqual(res.json, { error: { code: 'INTERNAL', message: 'Internal server error' } });
+  assert.equal((await invoiceRow(db, invoice)).payment_status, 'unpaid');
+  assert.ok(logged.mock.callCount() >= 1);
+  const text = logged.mock.calls
+    .flatMap((c) => c.arguments)
+    .map((a) => (a instanceof Error ? `${a.message} ${a.stack}` : JSON.stringify(a)))
+    .join(' ');
+  for (const leak of ['PRIVATE-BODY-MARKER', invoice, WEBHOOK_SECRET, 'sk_test_x', 'v1=']) {
+    assert.ok(!text.includes(leak), leak);
+  }
 });
 
 test('webhook invoice.paid cross-checks the Stripe invoice id and derives the payment method', async () => {
