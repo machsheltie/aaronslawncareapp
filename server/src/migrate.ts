@@ -1,14 +1,18 @@
 import { readdir, readFile } from 'node:fs/promises';
 import type { Db } from './db.ts';
 
-export async function runMigrations(db: Db, dir: URL): Promise<string[]> {
+export async function runMigrations(
+  db: Db,
+  dir: URL,
+  filter: (file: string) => boolean = () => true,
+): Promise<string[]> {
   await db.query(
     'create table if not exists schema_migrations (name text primary key, applied_at timestamptz default now())',
   );
   const done = new Set(
     (await db.query<{ name: string }>('select name from schema_migrations')).rows.map((r) => r.name),
   );
-  const files = (await readdir(dir)).filter((f) => f.endsWith('.sql')).sort();
+  const files = (await readdir(dir)).filter((f) => f.endsWith('.sql') && filter(f)).sort();
   const applied: string[] = [];
   for (const file of files) {
     if (done.has(file)) continue;

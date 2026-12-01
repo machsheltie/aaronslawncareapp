@@ -21,9 +21,11 @@ export function wrapPglite(pg: PGlite): Db {
   };
 }
 
-export async function createTestDb(): Promise<Db & { close(): Promise<void> }> {
+export async function createTestDb(opts: { business?: boolean } = {}): Promise<Db & { close(): Promise<void> }> {
   const pg = new PGlite();
   const db = wrapPglite(pg);
-  await runMigrations(db, new URL('../migrations/', import.meta.url));
+  await runMigrations(db, new URL('../migrations/', import.meta.url), (f) =>
+    Boolean(opts.business) || f !== '002_business.sql',
+  );
   return { ...db, close: () => pg.close() };
 }

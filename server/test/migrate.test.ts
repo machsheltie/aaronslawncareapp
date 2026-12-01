@@ -6,10 +6,10 @@ import { createTestDb, wrapPglite } from './helpers.ts';
 
 const dir = new URL('../migrations/', import.meta.url);
 
-test('applies 001 once', async () => {
+test('applies each migration once', async () => {
   const pg = new PGlite();
   const db = wrapPglite(pg);
-  assert.deepEqual(await runMigrations(db, dir), ['001_auth.sql']);
+  assert.deepEqual(await runMigrations(db, dir), ['001_auth.sql', '002_business.sql']);
   assert.deepEqual(await runMigrations(db, dir), []);
   await pg.close();
 });
