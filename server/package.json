@@ -8,6 +8,7 @@
   },
   "scripts": {
     "start": "node src/index.ts",
+    "set-password": "node scripts/set-password.ts",
     "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
