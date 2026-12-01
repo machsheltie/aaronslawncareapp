@@ -13,6 +13,10 @@ function row(...cells: (string | null)[]): string {
   return cells.map((c) => (c === null ? '\\N' : c)).join('\t');
 }
 
+const AUTH_HEADER =
+  'COPY auth.users (id, email, encrypted_password, created_at, deleted_at, email_confirmed_at, banned_until, is_anonymous, is_sso_user) FROM stdin;';
+const T = '2026-01-01 00:00:00+00';
+
 function fixture(opts: { location?: string | null } = {}): string {
   const cust = 'COPY public.customers (id, name, phone, property_address, notes, tags, property_location) FROM stdin;';
   const lines = [
@@ -39,9 +43,9 @@ function fixture(opts: { location?: string | null } = {}): string {
     row('Ann Test', 'Q-1', '[{"d":"x","n":1}]'),
     '\\.',
     '',
-    'COPY auth.users (id, email, encrypted_password, created_at, deleted_at) FROM stdin;',
-    row('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'Aaron@Example.com', HASH, '2026-01-01 00:00:00+00', null),
-    row('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'gone@example.com', HASH, '2026-01-01 00:00:00+00', '2026-02-01 00:00:00+00'),
+    AUTH_HEADER,
+    row('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'Aaron@Example.com', HASH, T, null, T, null, 'f', 'f'),
+    row('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'gone@example.com', HASH, T, '2026-02-01 00:00:00+00', T, null, 'f', 'f'),
     '\\.',
     '',
     'COPY auth.audit_log_entries (id) FROM stdin;',
@@ -82,8 +86,10 @@ test('parseCopyBlocks ignores blocks other than public.* and auth.users', () => 
 test('importDump loads business rows and auth users', async () => {
   const db = await createTestDb({ business: true });
   try {
-    const counts = await importDump(db, fixture(), { replace: false });
+    const { counts, users: report } = await importDump(db, fixture(), { replace: false });
     assert.deepEqual(counts, { customers: 2, recurring_schedules: 1, jobs: 1, quotes: 1, app_users: 1 });
+    assert.deepEqual(report.imported, ['aaron@example.com']);
+    assert.deepEqual(report.skipped, [{ email: 'gone@example.com', reason: 'deleted' }]);
     const users = await db.query<{ email: string; password_hash: string }>('select email, password_hash from app_users');
     assert.equal(users.rows.length, 1);
     assert.equal(users.rows[0].password_hash, HASH);
@@ -112,7 +118,7 @@ test('importDump replace reloads business tables and keeps existing users', asyn
   const db = await createTestDb({ business: true });
   try {
     await importDump(db, fixture(), { replace: false });
-    const counts = await importDump(db, fixture(), { replace: true });
+    const { counts } = await importDump(db, fixture(), { replace: true });
     assert.deepEqual(counts, { customers: 2, recurring_schedules: 1, jobs: 1, quotes: 1, app_users: 0 });
     const n = await db.query<{ n: number }>('select count(*)::int as n from customers');
     assert.equal(n.rows[0].n, 2);
@@ -139,6 +145,56 @@ test('importDump rejects a public table it has no home for', async () => {
   try {
     const sql = 'COPY public.mystery (id) FROM stdin;\n1\n\\.\n';
     await assert.rejects(importDump(db, sql, { replace: false }), /public\.mystery/);
+  } finally {
+    await db.close();
+  }
+});
+
+test('importDump imports only confirmed, active, non-anonymous logins and reports the rest', async () => {
+  const db = await createTestDb({ business: true });
+  try {
+    const sql = [
+      AUTH_HEADER,
+      row('a0000000-0000-0000-0000-000000000001', 'ok@example.com', HASH, T, null, T, null, 'f', 'f'),
+      row('a0000000-0000-0000-0000-000000000002', 'unconfirmed@example.com', HASH, T, null, null, null, 'f', 'f'),
+      row('a0000000-0000-0000-0000-000000000003', 'banned@example.com', HASH, T, null, T, '2999-01-01 00:00:00+00', 'f', 'f'),
+      row('a0000000-0000-0000-0000-000000000004', 'anon@example.com', HASH, T, null, T, null, 't', 'f'),
+      row('a0000000-0000-0000-0000-000000000005', 'sso@example.com', HASH, T, null, T, null, 'f', 't'),
+      row('a0000000-0000-0000-0000-000000000006', 'oldban@example.com', HASH, T, null, T, '2020-01-01 00:00:00+00', 'f', 'f'),
+      '\\.',
+      '',
+    ].join('\n');
+    const { counts, users } = await importDump(db, sql, { replace: false });
+    assert.deepEqual(counts, { app_users: 2 });
+    assert.deepEqual(users.imported, ['ok@example.com', 'oldban@example.com']);
+    assert.deepEqual(users.skipped, [
+      { email: 'unconfirmed@example.com', reason: 'email not confirmed' },
+      { email: 'banned@example.com', reason: 'banned' },
+      { email: 'anon@example.com', reason: 'anonymous' },
+      { email: 'sso@example.com', reason: 'sso user' },
+    ]);
+  } finally {
+    await db.close();
+  }
+});
+
+test('importDump insert failures name the table and SQLSTATE but not the offending value', async () => {
+  const db = await createTestDb({ business: true });
+  try {
+    const bad = 'not-a-uuid-SECRET-VALUE';
+    const sql = [
+      'COPY public.jobs (id, customer_id, service_type, scheduled_date) FROM stdin;',
+      row(bad, C1, 'mowing', '2026-04-08'),
+      '\\.',
+      '',
+    ].join('\n');
+    await assert.rejects(importDump(db, sql, { replace: false }), (err: Error) => {
+      assert.match(err.message, /public\.jobs/);
+      assert.match(err.message, /22P02/);
+      assert.ok(!err.message.includes(bad));
+      assert.ok(err.cause instanceof Error);
+      return true;
+    });
   } finally {
     await db.close();
   }

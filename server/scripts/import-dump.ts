@@ -26,8 +26,10 @@ async function main(): Promise<void> {
       },
     };
     await runMigrations(db, new URL('../migrations/', import.meta.url));
-    const counts = await importDump(db, sql, { replace });
+    const { counts, users } = await importDump(db, sql, { replace });
     for (const [table, n] of Object.entries(counts)) console.log(`${table}: ${n}`);
+    for (const email of users.imported) console.log(`user imported: ${email}`);
+    for (const u of users.skipped) console.log(`user skipped: ${u.email ?? '(no email)'} (${u.reason})`);
   } finally {
     await client.end();
   }

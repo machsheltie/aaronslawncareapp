@@ -1,5 +1,10 @@
 import type { Db } from './db.ts';
 
+export type ImportResult = {
+  counts: Record<string, number>;
+  users: { imported: string[]; skipped: { email: string | null; reason: string }[] };
+};
+
 export type CopyBlock = { columns: string[]; rows: (string | null)[][] };
 
 // Foreign-key order: parents before children. The 17 tables of 002_business.sql.
@@ -72,7 +77,7 @@ export async function importDump(
   db: Db,
   sql: string,
   opts: { replace: boolean },
-): Promise<Record<string, number>> {
+): Promise<ImportResult> {
   const blocks = parseCopyBlocks(sql);
   const known = new Set<string>(BUSINESS_TABLES);
   for (const name of blocks.keys()) {
@@ -89,6 +94,7 @@ export async function importDump(
   }
 
   const counts: Record<string, number> = {};
+  const users: ImportResult['users'] = { imported: [], skipped: [] };
   await db.query('begin');
   try {
     if (opts.replace) {
@@ -106,34 +112,76 @@ export async function importDump(
       const cols = block.columns.map(quoteIdent).join(', ');
       const marks = block.columns.map((_c, i) => `$${i + 1}`).join(', ');
       const stmt = `insert into public.${t} (${cols}) values (${marks})`;
-      for (const r of block.rows) await db.query(stmt, r);
+      for (const r of block.rows) await insertRow(db, `public.${t}`, stmt, r);
       counts[t] = block.rows.length;
     }
 
-    const users = blocks.get('auth.users');
-    if (users) {
+    const authUsers = blocks.get('auth.users');
+    if (authUsers) {
       const col = (n: string) => {
-        const i = users.columns.indexOf(n);
+        const i = authUsers.columns.indexOf(n);
         if (i < 0) throw new Error(`auth.users is missing column ${n}`);
         return i;
       };
-      const [iId, iEmail, iHash, iCreated, iDeleted] = ['id', 'email', 'encrypted_password', 'created_at', 'deleted_at'].map(col);
-      let inserted = 0;
-      for (const r of users.rows) {
-        if (r[iDeleted] !== null || r[iEmail] === null || r[iHash] === null) continue;
-        const res = await db.query(
+      const iId = col('id');
+      const iEmail = col('email');
+      const iHash = col('encrypted_password');
+      const iCreated = col('created_at');
+      const iDeleted = col('deleted_at');
+      const iConfirmed = col('email_confirmed_at');
+      const iBanned = col('banned_until');
+      const iAnon = col('is_anonymous');
+      const iSso = col('is_sso_user');
+      const now = Date.now();
+      for (const r of authUsers.rows) {
+        const email = r[iEmail];
+        const reason =
+          r[iDeleted] !== null ? 'deleted'
+          : email === null ? 'no email'
+          : r[iHash] === null ? 'no password'
+          : r[iConfirmed] === null ? 'email not confirmed'
+          : r[iBanned] !== null && isFutureOrUnparseable(r[iBanned], now) ? 'banned'
+          : r[iAnon] === 't' ? 'anonymous'
+          : r[iSso] === 't' ? 'sso user'
+          : null;
+        if (reason) {
+          users.skipped.push({ email, reason });
+          continue;
+        }
+        const res = await insertRow(
+          db,
+          'app_users',
           `insert into app_users (id, email, password_hash, created_at) values ($1, lower($2), $3, $4)
            on conflict do nothing returning id`,
-          [r[iId], r[iEmail], r[iHash], r[iCreated]],
+          [r[iId], email, r[iHash], r[iCreated]],
         );
-        inserted += res.rows.length;
+        if (res.rows.length > 0) users.imported.push(email!.toLowerCase());
+        else users.skipped.push({ email, reason: 'already exists' });
       }
-      counts.app_users = inserted;
+      counts.app_users = users.imported.length;
     }
     await db.query('commit');
   } catch (err) {
     await db.query('rollback');
     throw err;
   }
-  return counts;
+  return { counts, users };
+}
+
+// Postgres error messages can quote the offending cell value, so insert failures are
+// rethrown naming only the table and SQLSTATE; the original rides along as `cause`.
+async function insertRow(db: Db, table: string, stmt: string, params: (string | null)[]) {
+  try {
+    return await db.query(stmt, params);
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    throw new Error(`insert into ${table} failed (SQLSTATE ${typeof code === 'string' ? code : 'unknown'})`, { cause: err });
+  }
+}
+
+// A ban counts unless it has clearly expired; an unreadable timestamp fails closed.
+function isFutureOrUnparseable(value: string, now: number): boolean {
+  const iso = value.replace(' ', 'T').replace(/([+-]\d\d)$/, '$1:00');
+  const t = Date.parse(iso);
+  return Number.isNaN(t) || t > now;
 }
