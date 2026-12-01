@@ -30,8 +30,13 @@ export function createApp(deps: {
 
   function clientIp(req: IncomingMessage): string {
     const xff = req.headers['x-forwarded-for'];
-    const first = (Array.isArray(xff) ? xff[0] : xff)?.split(',')[0]?.trim();
-    return first || req.socket.remoteAddress || '';
+    const entries = (Array.isArray(xff) ? xff.join(',') : (xff ?? ''))
+      .split(',')
+      .map((e) => e.trim())
+      .filter(Boolean);
+    const hops = deps.config.trustedProxyHops;
+    const picked = entries.length >= hops ? entries[entries.length - hops] : entries[0];
+    return picked || req.socket.remoteAddress || '';
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

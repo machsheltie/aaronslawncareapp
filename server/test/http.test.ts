@@ -9,14 +9,14 @@ import { loadConfig } from '../src/config.ts';
 import type { Db } from '../src/db.ts';
 
 const ORIGIN = 'https://app.example';
-const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true };
+const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, trustedProxyHops: 1 };
 const db: Db = { query: async () => ({ rows: [] }) };
 const servers: http.Server[] = [];
 
-async function start(resolveUser = async (_t: string | undefined) => null as { id: string; email: string } | null) {
+async function start(hops = 1, resolveUser = async (_t: string | undefined) => null as { id: string; email: string } | null) {
   const app = createApp({
     db,
-    config,
+    config: { ...config, trustedProxyHops: hops },
     resolveUser,
     routes: (r) => {
       r.add('POST', '/api/echo', async (ctx) => ({ status: 200, json: { body: ctx.body, ip: ctx.ip } }));
@@ -78,11 +78,26 @@ test('POST with matching Origin reaches handler and uses leftmost X-Forwarded-Fo
   const base = await start();
   const res = await fetch(base + '/api/echo', {
     method: 'POST',
-    headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-forwarded-for': '1.2.3.4, 5.6.7.8' },
+    headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-forwarded-for': '6.6.6.6, 1.2.3.4' },
     body: '{"a":1}',
   });
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { body: { a: 1 }, ip: '1.2.3.4' });
+});
+
+const ipOf = async (base: string, xff?: string) => {
+  const res = await fetch(base + '/api/echo', {
+    method: 'POST',
+    headers: { origin: ORIGIN, 'content-type': 'application/json', ...(xff ? { 'x-forwarded-for': xff } : {}) },
+    body: '{}',
+  });
+  return ((await res.json()) as any).ip as string;
+};
+
+test('client IP honours trustedProxyHops, short lists and missing header', async () => {
+  assert.equal(await ipOf(await start(2), '6.6.6.6, 1.2.3.4, 10.0.0.1'), '1.2.3.4');
+  assert.equal(await ipOf(await start(3), '1.2.3.4'), '1.2.3.4');
+  assert.match(await ipOf(await start(1)), /127\.0\.0\.1/);
 });
 
 test('oversized body is 413', async () => {
@@ -100,7 +115,7 @@ test('malformed JSON is 400 BAD_JSON', async () => {
 
 test('auth route without cookie is 401; with cookie resolves user', async () => {
   const seen: (string | undefined)[] = [];
-  const base = await start(async (t) => {
+  const base = await start(1, async (t) => {
     seen.push(t);
     return t === 'good' ? { id: 'u1', email: 'a@b.c' } : null;
   });
@@ -149,9 +164,14 @@ test('loadConfig', () => {
   assert.throws(() => loadConfig({ APP_ORIGIN: 'x' }));
   assert.throws(() => loadConfig({ DATABASE_URL: 'x' }));
   assert.deepEqual(loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: 'o' }), {
-    databaseUrl: 'd', appOrigin: 'o', port: 3000, cookieSecure: true,
+    databaseUrl: 'd', appOrigin: 'o', port: 3000, cookieSecure: true, trustedProxyHops: 1,
   });
   const c = loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: 'o', PORT: '8080', COOKIE_SECURE: 'false' });
   assert.equal(c.port, 8080);
   assert.equal(c.cookieSecure, false);
+  const base = { DATABASE_URL: 'd', APP_ORIGIN: 'o' };
+  assert.equal(loadConfig({ ...base, TRUSTED_PROXY_HOPS: '2' }).trustedProxyHops, 2);
+  for (const bad of ['0', '-1', '1.5', 'abc', '']) {
+    assert.throws(() => loadConfig({ ...base, TRUSTED_PROXY_HOPS: bad }), bad);
+  }
 });
