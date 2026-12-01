@@ -22,6 +22,8 @@ export const QUERYABLE_TABLES: readonly string[] = [
 export type Relation = { kind: 'one' | 'many'; table: string; localCol: string; foreignCol: string };
 export type Schema = {
   columns: Record<string, Set<string>>;
+  // Columns of type json/jsonb per table; every loaded table has an entry (possibly empty).
+  jsonColumns: Record<string, Set<string>>;
   relations: Record<string, Record<string, Relation>>;
 };
 
@@ -30,14 +32,19 @@ export type Schema = {
 export async function loadSchema(db: Db, tables: readonly string[]): Promise<Schema> {
   const list = [...tables];
   const columns: Schema['columns'] = {};
+  const jsonColumns: Schema['jsonColumns'] = {};
   const relations: Schema['relations'] = {};
 
-  const cols = await db.query<{ table_name: string; column_name: string }>(
-    `select table_name, column_name from information_schema.columns
+  const cols = await db.query<{ table_name: string; column_name: string; data_type: string }>(
+    `select table_name, column_name, data_type from information_schema.columns
      where table_schema = 'public' and table_name = any($1)`,
     [list],
   );
-  for (const r of cols.rows) (columns[r.table_name] ??= new Set()).add(r.column_name);
+  for (const r of cols.rows) {
+    (columns[r.table_name] ??= new Set()).add(r.column_name);
+    const json = (jsonColumns[r.table_name] ??= new Set());
+    if (r.data_type === 'json' || r.data_type === 'jsonb') json.add(r.column_name);
+  }
 
   const fks = await db.query<{
     constraint_name: string;
@@ -79,5 +86,5 @@ export async function loadSchema(db: Db, tables: readonly string[]): Promise<Sch
     add(r.ref_table, { kind: 'many', table: r.src_table, localCol: r.ref_col, foreignCol: r.src_col });
   }
 
-  return { columns, relations };
+  return { columns, jsonColumns, relations };
 }

@@ -6,8 +6,8 @@ import { QUERYABLE_TABLES, loadSchema } from '../src/query/schema.ts';
 async function fixture() {
   const db = await createTestDb();
   await db.query(`
-    create table customers (id uuid primary key, name text);
-    create table jobs (id uuid primary key, customer_id uuid references customers(id));
+    create table customers (id uuid primary key, name text, prefs jsonb, tags text[]);
+    create table jobs (id uuid primary key, customer_id uuid references customers(id), extra json);
     create table equipment (id uuid primary key);
     create table maintenance_log (id uuid primary key, equipment_id uuid references equipment(id));
   `);
@@ -25,7 +25,17 @@ test('loads columns, skipping missing tables', async () => {
   const db = await fixture();
   const schema = await loadSchema(db, QUERYABLE_TABLES);
   assert.deepEqual(Object.keys(schema.columns).sort(), ['customers', 'equipment', 'jobs', 'maintenance_log']);
-  assert.deepEqual([...schema.columns.customers].sort(), ['id', 'name']);
+  assert.deepEqual([...schema.columns.customers].sort(), ['id', 'name', 'prefs', 'tags']);
+  await db.close();
+});
+
+test('json and jsonb columns are listed per table, with an entry for every loaded table', async () => {
+  const db = await fixture();
+  const schema = await loadSchema(db, QUERYABLE_TABLES);
+  assert.deepEqual(Object.keys(schema.jsonColumns).sort(), Object.keys(schema.columns).sort());
+  assert.deepEqual([...schema.jsonColumns.customers], ['prefs']);
+  assert.deepEqual([...schema.jsonColumns.jobs], ['extra']);
+  assert.equal(schema.jsonColumns.equipment.size, 0);
   await db.close();
 });
 

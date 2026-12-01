@@ -32,7 +32,8 @@ async function setup() {
   const db = await createTestDb();
   dbs.push(db);
   await db.query(`
-    create table customers (id uuid primary key default gen_random_uuid(), name text not null, phone text);
+    create table customers (id uuid primary key default gen_random_uuid(), name text not null, phone text, tags text[]);
+    create table quotes (id uuid primary key default gen_random_uuid(), items jsonb not null default '[]', discounts jsonb);
     create table jobs (id uuid primary key default gen_random_uuid(), customer_id uuid references customers(id), status text, meta jsonb);
     create table equipment (id uuid primary key default gen_random_uuid(), name text);
     create table maintenance_log (id uuid primary key default gen_random_uuid(), equipment_id uuid references equipment(id), notes text);
@@ -122,6 +123,28 @@ test('mutations without returning give data null; filters, in, count', async () 
   assert.deepEqual(del.json, { data: null });
   const left = await query({ table: 'customers', action: 'select', count: 'exact', head: true });
   assert.equal(left.json.count, 2);
+});
+
+test('jsonb arrays store as JSON; text[] still binds as a Postgres array', async () => {
+  const { query } = await setup();
+  const items = [{ description: 'Mow', price: 40 }];
+  const ins = await query({ table: 'quotes', action: 'insert', values: { items, discounts: [] }, returning: '*', single: 'one' });
+  assert.equal(ins.status, 200, JSON.stringify(ins.json));
+  assert.deepEqual((ins.json.data as { items: unknown }).items, items);
+  const id = (ins.json.data as { id: string }).id;
+
+  const back = await query({ table: 'quotes', action: 'select', select: 'items, discounts', filters: [{ col: 'id', op: 'eq', value: id }], single: 'one' });
+  assert.deepEqual(back.json.data, { items, discounts: [] });
+
+  const upd = await query({ table: 'quotes', action: 'update', values: { discounts: [{ pct: 10 }] }, filters: [{ col: 'id', op: 'eq', value: id }], returning: 'discounts' });
+  assert.deepEqual(upd.json.data, [{ discounts: [{ pct: 10 }] }]);
+
+  const def = await query({ table: 'quotes', action: 'insert', values: {}, returning: 'items', single: 'one' });
+  assert.deepEqual(def.json.data, { items: [] });
+
+  const cust = await query({ table: 'customers', action: 'insert', values: { name: 'T', tags: ['vip', 'weekly'] }, returning: 'tags', single: 'one' });
+  assert.equal(cust.status, 200, JSON.stringify(cust.json));
+  assert.deepEqual(cust.json.data, { tags: ['vip', 'weekly'] });
 });
 
 test('single one / maybe', async () => {

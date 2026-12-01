@@ -5,10 +5,18 @@ import type { Schema } from '../src/query/schema.ts';
 
 const schema: Schema = {
   columns: {
-    customers: new Set(['id', 'name', 'phone']),
+    customers: new Set(['id', 'name', 'phone', 'tags']),
     jobs: new Set(['id', 'customer_id', 'status', 'price', 'notes']),
     equipment: new Set(['id', 'name']),
     maintenance_log: new Set(['id', 'equipment_id', 'notes']),
+    quotes: new Set(['id', 'items', 'discounts']),
+  },
+  jsonColumns: {
+    customers: new Set(),
+    jobs: new Set(),
+    equipment: new Set(),
+    maintenance_log: new Set(),
+    quotes: new Set(['items', 'discounts']),
   },
   relations: {
     jobs: { customers: { kind: 'one', table: 'customers', localCol: 'customer_id', foreignCol: 'id' } },
@@ -209,9 +217,40 @@ test('insert empty object uses default values; returning columns', () => {
   assert.equal(c({ table: 'customers', action: 'insert', values: [{}] }).text, 'insert into "customers" default values');
 });
 
-test('insert passes object values through for jsonb', () => {
+test('non-json columns get values unchanged; text[] keeps the raw JS array', () => {
   const obj = { a: 1 };
   assert.deepEqual(c({ table: 'jobs', action: 'insert', values: { notes: obj } }).values, [obj]);
+  const tags = ['vip', 'weekly'];
+  const q = c({ table: 'customers', action: 'insert', values: { tags } });
+  assert.equal(q.values[0], tags);
+  assert.deepEqual(
+    c({ table: 'customers', action: 'update', values: { tags }, filters: [{ col: 'id', op: 'eq', value: 'x' }] }).values,
+    [tags, 'x'],
+  );
+});
+
+test('json/jsonb columns get JSON text in insert, update and filters; null stays null', () => {
+  const ins = c({ table: 'quotes', action: 'insert', values: { items: [{ a: 1 }] } });
+  assert.equal(ins.text, 'insert into "quotes" ("items") values ($1)');
+  assert.deepEqual(ins.values, ['[{"a":1}]']);
+  assert.equal(typeof ins.values[0], 'string');
+
+  const multi = c({ table: 'quotes', action: 'insert', values: [{ items: [], discounts: null }, { items: 'x', id: 'q' }] });
+  assert.deepEqual(multi.values, ['[]', null, '"x"', 'q']);
+
+  const upd = c({ table: 'quotes', action: 'update', values: { discounts: { pct: 10 }, items: null }, filters: [{ col: 'id', op: 'eq', value: 'q' }] });
+  assert.deepEqual(upd.values, ['{"pct":10}', null, 'q']);
+
+  const f = c({
+    table: 'quotes',
+    action: 'select',
+    filters: [
+      { col: 'items', op: 'eq', value: 'x' },
+      { col: 'discounts', op: 'in', value: [1, 'y'] },
+      { col: 'id', op: 'eq', value: 'q' },
+    ],
+  });
+  assert.deepEqual(f.values, ['"x"', ['1', '"y"'], 'q']);
 });
 
 test('bad insert values', () => {

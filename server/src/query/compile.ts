@@ -67,6 +67,13 @@ function tableIdent(schema: Schema, table: unknown): string {
 
 const isScalar = (v: unknown) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
 
+// json/jsonb columns always get JSON text: node-postgres would otherwise send a JS array
+// as a Postgres array literal. null/undefined pass through so SQL NULL still works.
+function bindValue(schema: Schema, table: string, column: string, v: unknown): unknown {
+  if (v === null || v === undefined || !own(schema.jsonColumns, table)?.has(column)) return v;
+  return JSON.stringify(v);
+}
+
 class Params {
   values: unknown[] = [];
   add(v: unknown): string {
@@ -96,12 +103,13 @@ function compileFilter(f: unknown, schema: Schema, table: string, p: Params, dep
     if (!Array.isArray(value) || !value.every((v) => typeof v === 'string' || typeof v === 'number')) {
       return fail('BAD_FILTER', 'in takes an array of strings or numbers');
     }
-    return value.length === 0 ? 'false' : `${ref} = any(${p.add(value)})`;
+    if (value.length === 0) return 'false';
+    return `${ref} = any(${p.add(value.map((v) => bindValue(schema, table, f.col as string, v)))})`;
   }
   const sqlOp = own(BINARY_OPS, op);
   if (sqlOp === undefined) return fail('BAD_FILTER', `unknown operator ${op}`);
   if (!isScalar(value)) return fail('BAD_FILTER', `${op} takes a string, number or boolean`);
-  return `${ref} ${sqlOp} ${p.add(value)}`;
+  return `${ref} ${sqlOp} ${p.add(bindValue(schema, table, f.col, value))}`;
 }
 
 function compileWhere(filters: unknown, schema: Schema, table: string, p: Params): string {
@@ -207,7 +215,7 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
       return { text: `insert into ${t} default values${returning}`, values: p.values, shape: 'rows' };
     }
     const tuples = (rows as Record<string, unknown>[]).map(
-      (r) => `(${keys.map((k) => (Object.hasOwn(r, k) ? p.add(r[k]) : 'default')).join(', ')})`,
+      (r) => `(${keys.map((k) => (Object.hasOwn(r, k) ? p.add(bindValue(schema, table, k, r[k])) : 'default')).join(', ')})`,
     );
     return {
       text: `insert into ${t} (${quoted.join(', ')}) values ${tuples.join(', ')}${returning}`,
@@ -220,7 +228,7 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
   if (q.action === 'update') {
     if (!isObject(q.values) || Object.keys(q.values).length === 0) fail('BAD_VALUES', 'update needs one non-empty object');
     const values = q.values as Record<string, unknown>;
-    const sets = Object.keys(values).map((k) => `${col(schema, table, k)} = ${p.add(values[k])}`);
+    const sets = Object.keys(values).map((k) => `${col(schema, table, k)} = ${p.add(bindValue(schema, table, k, values[k]))}`);
     if (!hasFilters) fail('MISSING_FILTER', 'update requires at least one filter');
     const where = compileWhere(q.filters, schema, table, p);
     return { text: `update ${t} t0 set ${sets.join(', ')}${where}${compileReturning(q, schema, table)}`, values: p.values, shape: 'rows' };
