@@ -25,3 +25,11 @@ test('verifies a Supabase $2a$10$ hash unchanged', async () => {
 test('a malformed hash verifies as false without throwing', async () => {
   assert.equal(await verifyPassword('x', 'not-a-hash'), false);
 });
+
+test('the unknown-email dummy hash costs the same as migrated Supabase hashes; new hashes stay at 12', async () => {
+  const bcrypt = (await import('bcryptjs')).default;
+  const { DUMMY_HASH } = await import('../src/auth/routes.ts');
+  assert.equal(bcrypt.getRounds(DUMMY_HASH), bcrypt.getRounds(SUPABASE_FIXTURE));
+  assert.equal(bcrypt.getRounds(DUMMY_HASH), 10);
+  assert.equal(bcrypt.getRounds(await hashPassword('x')), 12);
+});

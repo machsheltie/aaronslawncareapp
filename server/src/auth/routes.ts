@@ -8,7 +8,10 @@ import { createSession, deleteSession } from './sessions.ts';
 import { markAttemptSucceeded, reserveLoginAttempt } from './rateLimit.ts';
 
 // Compared against when the email is unknown so both failure paths cost one bcrypt compare.
-const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 12);
+// Cost 10 matches the hashes migrated from Supabase (nearly every real user): a cost-12 dummy
+// made unknown emails ~4x slower than known ones, revealing which emails exist.
+// New hashes (passwords.ts) stay at cost 12.
+export const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 10);
 
 export function registerAuthRoutes(r: Router, deps: { db: Db; config: Config; now?: () => Date }): void {
   const { db, config } = deps;

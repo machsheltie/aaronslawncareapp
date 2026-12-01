@@ -1,6 +1,9 @@
 import { PGlite } from '@electric-sql/pglite';
-import type { Db } from '../src/db.ts';
+import { PG_TYPE_PARSERS, type Db } from '../src/db.ts';
 import { runMigrations } from '../src/migrate.ts';
+
+// Same result shapes as createPgDb: date as 'YYYY-MM-DD', numeric and int8 as numbers.
+const options = { parsers: PG_TYPE_PARSERS as Record<number, (value: string) => unknown> };
 
 // Wraps PGlite as a Db. Param-less calls use exec() (simple protocol) so
 // multi-statement migration files run, matching node-postgres behaviour.
@@ -8,11 +11,11 @@ export function wrapPglite(pg: PGlite): Db {
   return {
     async query<R = Record<string, unknown>>(text: string, params?: unknown[]) {
       if (!params || params.length === 0) {
-        const results = await pg.exec(text);
+        const results = await pg.exec(text, options);
         const last = results[results.length - 1];
         return { rows: (last?.rows ?? []) as R[] };
       }
-      const res = await pg.query<R>(text, params);
+      const res = await pg.query<R>(text, params, options);
       return { rows: res.rows };
     },
   };

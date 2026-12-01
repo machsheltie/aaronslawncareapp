@@ -1,4 +1,4 @@
-import { test, after } from 'node:test';
+import { test, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -8,6 +8,8 @@ import { getSessionUser } from '../src/auth/sessions.ts';
 import { registerAuthRoutes } from '../src/auth/routes.ts';
 import { registerQueryRoutes } from '../src/query/routes.ts';
 import { QUERYABLE_TABLES, loadSchema } from '../src/query/schema.ts';
+import type { Db } from '../src/db.ts';
+import type { Schema } from '../src/query/schema.ts';
 import { createTestDb } from './helpers.ts';
 
 const ORIGIN = 'https://app.example';
@@ -34,7 +36,8 @@ async function setup() {
   await db.query(`
     create table customers (id uuid primary key default gen_random_uuid(), name text not null, phone text, tags text[]);
     create table quotes (id uuid primary key default gen_random_uuid(), items jsonb not null default '[]', discounts jsonb);
-    create table jobs (id uuid primary key default gen_random_uuid(), customer_id uuid references customers(id), status text, meta jsonb);
+    create table jobs (id uuid primary key default gen_random_uuid(), customer_id uuid references customers(id), status text, meta jsonb,
+      scheduled_date date, price numeric(10,2), visits bigint);
     create table equipment (id uuid primary key default gen_random_uuid(), name text);
     create table maintenance_log (id uuid primary key default gen_random_uuid(), equipment_id uuid references equipment(id), notes text);
   `);
@@ -100,6 +103,59 @@ test('insert with returning, then select with a many-to-one embed', async () => 
 
   const many = await query({ table: 'customers', action: 'select', select: 'name, jobs(status)' });
   assert.deepEqual(many.json.data, [{ name: 'Ann', jobs: [{ status: 'open' }] }]);
+});
+
+test('date is a YYYY-MM-DD string, numeric and int8 are numbers, top-level and embedded', async () => {
+  const { query } = await setup();
+  const cust = await query({ table: 'customers', action: 'insert', values: { name: 'Ann' }, returning: 'id', single: 'one' });
+  const customerId = (cust.json.data as { id: string }).id;
+  const job = { customer_id: customerId, scheduled_date: '2026-12-01', price: 40.5, visits: 3 };
+  const ins = await query({ table: 'jobs', action: 'insert', values: job });
+  assert.equal(ins.status, 200, JSON.stringify(ins.json));
+
+  const top = await query({ table: 'jobs', action: 'select', select: 'scheduled_date, price, visits', single: 'one' });
+  assert.deepEqual(top.json.data, { scheduled_date: '2026-12-01', price: 40.5, visits: 3 });
+
+  const embedded = await query({ table: 'customers', action: 'select', select: 'name, jobs(scheduled_date, price)', single: 'one' });
+  assert.deepEqual(embedded.json.data, { name: 'Ann', jobs: [{ scheduled_date: '2026-12-01', price: 40.5 }] });
+
+  const star = await query({ table: 'jobs', action: 'select', select: '*', single: 'one' });
+  const row = star.json.data as Record<string, unknown>;
+  assert.equal(row.scheduled_date, '2026-12-01');
+  assert.equal(row.price, 40.5);
+});
+
+test('insert and update with returning embeds give the nested object back', async () => {
+  const { query } = await setup();
+  const cust = await query({ table: 'customers', action: 'insert', values: { name: 'Ann', phone: '5' }, returning: 'id', single: 'one' });
+  const customerId = (cust.json.data as { id: string }).id;
+
+  const ins = await query({
+    table: 'jobs',
+    action: 'insert',
+    values: { customer_id: customerId, status: 'open', scheduled_date: '2026-12-01' },
+    returning: '*, customers(name)',
+    single: 'one',
+  });
+  assert.equal(ins.status, 200, JSON.stringify(ins.json));
+  const job = ins.json.data as { id: string; status: string; scheduled_date: string; customers: unknown };
+  assert.equal(job.status, 'open');
+  assert.equal(job.scheduled_date, '2026-12-01');
+  assert.deepEqual(job.customers, { name: 'Ann' });
+
+  const upd = await query({
+    table: 'jobs',
+    action: 'update',
+    values: { status: 'done' },
+    filters: [{ col: 'id', op: 'eq', value: job.id }],
+    returning: 'id, status, customers(name, phone)',
+    single: 'one',
+  });
+  assert.equal(upd.status, 200, JSON.stringify(upd.json));
+  assert.deepEqual(upd.json.data, { id: job.id, status: 'done', customers: { name: 'Ann', phone: '5' } });
+
+  const many = await query({ table: 'jobs', action: 'insert', values: [{ status: 'a' }, { status: 'b' }], returning: 'status, customers(name)' });
+  assert.deepEqual(many.json.data, [{ status: 'a', customers: null }, { status: 'b', customers: null }]);
 });
 
 test('mutations without returning give data null; filters, in, count', async () => {
@@ -198,5 +254,68 @@ test('non-object body gives BAD_REQUEST', async () => {
     const res = await query(body);
     assert.equal(res.status, 400);
     assert.equal(res.json.error?.code, 'BAD_REQUEST');
+  }
+});
+
+// A pg-shaped error, as node-postgres raises it.
+const pgError = (code: string, message: string, severity = 'ERROR') => Object.assign(new Error(message), { code, severity });
+
+async function stubServer(error: unknown) {
+  const db: Db = { query: async () => Promise.reject(error) };
+  const schema: Schema = { columns: { customers: new Set(['id', 'name']) }, jsonColumns: { customers: new Set() }, relations: {} };
+  const app = createApp({
+    db,
+    config,
+    resolveUser: async () => ({ id: 'u', email: EMAIL }),
+    routes: (r) => registerQueryRoutes(r, { db, schema }),
+  });
+  const server = http.createServer(app);
+  servers.push(server);
+  await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));
+  const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/query`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: ORIGIN },
+    body: JSON.stringify({ table: 'customers', action: 'select' }),
+  });
+  return { status: res.status, text: await res.text() };
+}
+
+test('client-class SQLSTATEs (22, 23, 40, 42, P0) are 400 with the pg code and message', async () => {
+  for (const [code, message] of [
+    ['23502', 'null value in column "name" of relation "customers" violates not-null constraint'],
+    ['22P02', 'invalid input syntax for type uuid: "nope"'],
+    ['40001', 'could not serialize access due to concurrent update'],
+    ['42703', 'column "x" does not exist'],
+    ['P0001', 'raised by a trigger'],
+  ]) {
+    const res = await stubServer(pgError(code, message));
+    assert.equal(res.status, 400, code);
+    assert.deepEqual(JSON.parse(res.text), { error: { code, message } });
+  }
+});
+
+test('other postgres errors are 503 DB_UNAVAILABLE, logged server-side, with no detail in the body', async () => {
+  const logged = mock.method(console, 'error', () => {});
+  try {
+    const cases = [
+      pgError('28P01', 'password authentication failed for user "railway_role"', 'FATAL'),
+      pgError('08006', 'connection failure', 'FATAL'),
+      pgError('53300', 'sorry, too many clients already', 'FATAL'),
+      pgError('57P01', 'terminating connection due to administrator command', 'FATAL'),
+      pgError('58030', 'could not write to file', 'ERROR'),
+      pgError('XX000', 'internal error', 'ERROR'),
+      Object.assign(new Error('connect ECONNREFUSED 10.0.0.1:5432'), { code: 'ECONNREFUSED' }),
+      new Error('timeout exceeded when trying to connect'),
+    ];
+    for (const err of cases) {
+      const res = await stubServer(err);
+      assert.equal(res.status, 503, err.message);
+      assert.deepEqual(JSON.parse(res.text), { error: { code: 'DB_UNAVAILABLE', message: 'Database unavailable' } });
+    }
+    const auth = await stubServer(cases[0]);
+    assert.doesNotMatch(auth.text, /railway_role|password|28P01/);
+    assert.ok(logged.mock.calls.some((c) => c.arguments.some((a) => a === cases[0])), 'the real error is logged');
+  } finally {
+    logged.mock.restore();
   }
 });

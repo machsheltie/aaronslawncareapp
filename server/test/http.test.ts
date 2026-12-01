@@ -163,15 +163,27 @@ test('cookie helpers', () => {
 test('loadConfig', () => {
   assert.throws(() => loadConfig({ APP_ORIGIN: 'x' }));
   assert.throws(() => loadConfig({ DATABASE_URL: 'x' }));
-  assert.deepEqual(loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: 'o' }), {
-    databaseUrl: 'd', appOrigin: 'o', port: 3000, cookieSecure: true, trustedProxyHops: 1,
+  const O = 'https://x.netlify.app';
+  assert.deepEqual(loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: O }), {
+    databaseUrl: 'd', appOrigin: O, port: 3000, cookieSecure: true, trustedProxyHops: 1,
   });
-  const c = loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: 'o', PORT: '8080', COOKIE_SECURE: 'false' });
+  const c = loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: O, PORT: '8080', COOKIE_SECURE: 'false' });
   assert.equal(c.port, 8080);
   assert.equal(c.cookieSecure, false);
-  const base = { DATABASE_URL: 'd', APP_ORIGIN: 'o' };
+  const base = { DATABASE_URL: 'd', APP_ORIGIN: O };
   assert.equal(loadConfig({ ...base, TRUSTED_PROXY_HOPS: '2' }).trustedProxyHops, 2);
   for (const bad of ['0', '-1', '1.5', 'abc', '']) {
     assert.throws(() => loadConfig({ ...base, TRUSTED_PROXY_HOPS: bad }), bad);
+  }
+});
+
+test('loadConfig normalizes APP_ORIGIN to a bare origin', () => {
+  const origin = (v: string) => loadConfig({ DATABASE_URL: 'd', APP_ORIGIN: v }).appOrigin;
+  assert.equal(origin('https://x.netlify.app/'), 'https://x.netlify.app');
+  assert.equal(origin('https://x.netlify.app'), 'https://x.netlify.app');
+  assert.equal(origin('HTTPS://X.Netlify.App:443'), 'https://x.netlify.app');
+  assert.equal(origin('http://localhost:5173'), 'http://localhost:5173');
+  for (const bad of ['garbage', 'x.netlify.app', 'ftp://x.netlify.app', 'https://x.netlify.app/app', 'https://x.netlify.app/?a=1', 'https://x.netlify.app/#h', 'https://x.netlify.app?', 'https://u:p@x.netlify.app']) {
+    assert.throws(() => origin(bad), /APP_ORIGIN must be an http\(s\) origin/, bad);
   }
 });

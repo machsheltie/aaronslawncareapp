@@ -1,7 +1,19 @@
+// Creates or updates an app user's password.
+//
+// Usage, from PowerShell or Windows Terminal (not Git Bash, which would echo the password):
+//   railway run --service <api> node scripts/set-password.ts <email>
+//
+// `railway run` injects the service's private DATABASE_URL, which a laptop can't reach, so
+// this reads DATABASE_PUBLIC_URL first (reference the Postgres service's public URL on the
+// API service), then falls back to DATABASE_URL.
+//
+// Piping a password in (echo pw | node scripts/set-password.ts <email>) works everywhere
+// except Git Bash on Windows, where SET_PASSWORD_ALLOW_PIPE=1 is needed to say it's deliberate.
 import readline from 'node:readline';
 import { createPgDb } from '../src/db.ts';
 import { runMigrations } from '../src/migrate.ts';
 import { setPassword, MIN_PASSWORD_LENGTH } from '../src/auth/setPassword.ts';
+import { applyKeys, cliDatabaseUrl, pipedInputRefusal } from './passwordInput.ts';
 
 function readHidden(prompt: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -19,12 +31,10 @@ function readHidden(prompt: string): Promise<string> {
       fn();
     };
     const onData = (chunk: string) => {
-      for (const ch of chunk) {
-        if (ch === '\r' || ch === '\n') return done(() => resolve(value));
-        if (ch === '\u0003') return done(() => reject(new Error('Cancelled')));
-        if (ch === '\u007f' || ch === '\b') value = value.slice(0, -1);
-        else value += ch;
-      }
+      const res = applyKeys(value, chunk);
+      value = res.value;
+      if (res.done === 'enter') done(() => resolve(value));
+      else if (res.done === 'cancel') done(() => reject(new Error('Cancelled')));
     };
     stdin.on('data', onData);
   });
@@ -40,7 +50,10 @@ async function readPiped(): Promise<string> {
 }
 
 async function getPassword(): Promise<string> {
-  if (!process.stdin.isTTY) return readPiped();
+  const isTTY = process.stdin.isTTY === true;
+  const refusal = pipedInputRefusal({ isTTY, platform: process.platform, env: process.env });
+  if (refusal) throw new Error(refusal);
+  if (!isTTY) return readPiped();
   const first = await readHidden('New password: ');
   const second = await readHidden('Repeat password: ');
   if (first !== second) throw new Error('Passwords do not match');
@@ -50,8 +63,7 @@ async function getPassword(): Promise<string> {
 async function main(): Promise<void> {
   const email = process.argv[2];
   if (!email) throw new Error('Usage: node scripts/set-password.ts <email>');
-  const databaseUrl = process.env.DATABASE_URL;
-  if (!databaseUrl) throw new Error('DATABASE_URL is required');
+  const databaseUrl = cliDatabaseUrl(process.env);
   const password = await getPassword();
   if (password.length < MIN_PASSWORD_LENGTH) {
     throw new Error(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`);

@@ -1,5 +1,5 @@
 import { HttpError } from '../http/router.ts';
-import { parseSelect } from './parseSelect.ts';
+import { parseSelect, type SelectNode } from './parseSelect.ts';
 import type { Schema } from './schema.ts';
 
 export type Filter =
@@ -129,6 +129,29 @@ function rowJson(schema: Schema, table: string, alias: string, cols: '*' | strin
   return `json_build_object(${pairs.join(', ')})`;
 }
 
+// The select list for `node` over `table` aliased as `base` (t0 for selects, m for the
+// mutation CTE): base columns, then one correlated subselect per embed. Adds no params.
+function selectList(node: SelectNode, schema: Schema, table: string, base: 't0' | 'm'): string {
+  const list: string[] = [];
+  if (node.cols === '*') list.push(`${base}.*`);
+  else for (const c of node.cols) list.push(`${base}.${col(schema, table, c)}`);
+
+  node.embeds.forEach((e, i) => {
+    const rel = own(own(schema.relations, table), e.rel);
+    if (!rel) return fail('UNKNOWN_RELATION', `unknown relation ${table}.${e.rel}`);
+    const a = `t${i + 1}`;
+    const rt = tableIdent(schema, rel.table);
+    const on = `${a}.${col(schema, rel.table, rel.foreignCol)} = ${base}.${col(schema, table, rel.localCol)}`;
+    const json = rowJson(schema, rel.table, a, e.cols);
+    const sub =
+      rel.kind === 'one'
+        ? `(select ${json} from ${rt} ${a} where ${on})`
+        : `coalesce((select json_agg(${json}) from ${rt} ${a} where ${on}), '[]'::json)`;
+    list.push(`${sub} as ${rt}`);
+  });
+  return list.join(', ');
+}
+
 function compileSelect(q: Record<string, unknown>, schema: Schema, table: string, p: Params): CompiledQuery {
   const t = tableIdent(schema, table);
   if (q.values !== undefined || q.returning !== undefined) fail('UNSUPPORTED', 'values/returning are for mutations');
@@ -148,25 +171,7 @@ function compileSelect(q: Record<string, unknown>, schema: Schema, table: string
 
   if (q.select !== undefined && typeof q.select !== 'string') fail('BAD_REQUEST', 'select must be a string');
   const node = parseSelect((q.select as string | undefined) ?? '*');
-  const list: string[] = [];
-  if (node.cols === '*') list.push('t0.*');
-  else for (const c of node.cols) list.push(`t0.${col(schema, table, c)}`);
-
-  node.embeds.forEach((e, i) => {
-    const rel = own(own(schema.relations, table), e.rel);
-    if (!rel) return fail('UNKNOWN_RELATION', `unknown relation ${table}.${e.rel}`);
-    const a = `t${i + 1}`;
-    const rt = tableIdent(schema, rel.table);
-    const on = `${a}.${col(schema, rel.table, rel.foreignCol)} = t0.${col(schema, table, rel.localCol)}`;
-    const json = rowJson(schema, rel.table, a, e.cols);
-    const sub =
-      rel.kind === 'one'
-        ? `(select ${json} from ${rt} ${a} where ${on})`
-        : `coalesce((select json_agg(${json}) from ${rt} ${a} where ${on}), '[]'::json)`;
-    list.push(`${sub} as ${rt}`);
-  });
-
-  let text = `select ${list.join(', ')} from ${t} t0` + compileWhere(q.filters, schema, table, p);
+  let text = `select ${selectList(node, schema, table, 't0')} from ${t} t0` + compileWhere(q.filters, schema, table, p);
 
   if (q.order !== undefined) {
     if (!Array.isArray(q.order)) fail('BAD_REQUEST', 'order must be an array');
@@ -181,17 +186,22 @@ function compileSelect(q: Record<string, unknown>, schema: Schema, table: string
   return { text, values: p.values, shape: 'rows' };
 }
 
-function compileReturning(q: Record<string, unknown>, schema: Schema, table: string): string {
+// Adds what `returning` asks for to a compiled insert/update/delete `stmt`. Without embeds
+// this is a plain returning clause. With embeds the mutation becomes a CTE and each embed
+// is correlated to its rows:
+//   with m as (<stmt> returning *) select <cols of m>, <embed subselects> from m
+// Embeds add no params, so the mutation's $n numbering is unchanged.
+function withReturning(stmt: string, q: Record<string, unknown>, schema: Schema, table: string): string {
   if (q.returning === undefined) {
     if (q.single !== undefined) fail('UNSUPPORTED', 'single on a mutation needs returning');
-    return '';
+    return stmt;
   }
   if (typeof q.returning !== 'string') return fail('BAD_REQUEST', 'returning must be a string');
   if (q.single !== undefined && q.single !== 'one' && q.single !== 'maybe') fail('BAD_REQUEST', 'bad single');
   const node = parseSelect(q.returning);
-  if (node.embeds.length) fail('UNSUPPORTED', 'embeds are not supported in returning');
-  if (node.cols === '*') return ' returning *';
-  return ' returning ' + node.cols.map((c) => col(schema, table, c)).join(', ');
+  if (node.embeds.length) return `with m as (${stmt} returning *) select ${selectList(node, schema, table, 'm')} from m`;
+  if (node.cols === '*') return `${stmt} returning *`;
+  return `${stmt} returning ` + node.cols.map((c) => col(schema, table, c)).join(', ');
 }
 
 function compileMutation(q: Record<string, unknown>, schema: Schema, table: string, p: Params): CompiledQuery {
@@ -209,16 +219,15 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
     const keys: string[] = [];
     for (const r of rows as Record<string, unknown>[]) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
     const quoted = keys.map((k) => col(schema, table, k));
-    const returning = compileReturning(q, schema, table);
     if (keys.length === 0) {
       if (rows.length > 1) fail('BAD_VALUES', 'multiple empty rows are not supported');
-      return { text: `insert into ${t} default values${returning}`, values: p.values, shape: 'rows' };
+      return { text: withReturning(`insert into ${t} default values`, q, schema, table), values: p.values, shape: 'rows' };
     }
     const tuples = (rows as Record<string, unknown>[]).map(
       (r) => `(${keys.map((k) => (Object.hasOwn(r, k) ? p.add(bindValue(schema, table, k, r[k])) : 'default')).join(', ')})`,
     );
     return {
-      text: `insert into ${t} (${quoted.join(', ')}) values ${tuples.join(', ')}${returning}`,
+      text: withReturning(`insert into ${t} (${quoted.join(', ')}) values ${tuples.join(', ')}`, q, schema, table),
       values: p.values,
       shape: 'rows',
     };
@@ -231,13 +240,13 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
     const sets = Object.keys(values).map((k) => `${col(schema, table, k)} = ${p.add(bindValue(schema, table, k, values[k]))}`);
     if (!hasFilters) fail('MISSING_FILTER', 'update requires at least one filter');
     const where = compileWhere(q.filters, schema, table, p);
-    return { text: `update ${t} t0 set ${sets.join(', ')}${where}${compileReturning(q, schema, table)}`, values: p.values, shape: 'rows' };
+    return { text: withReturning(`update ${t} t0 set ${sets.join(', ')}${where}`, q, schema, table), values: p.values, shape: 'rows' };
   }
 
   if (q.values !== undefined) fail('UNSUPPORTED', 'delete does not take values');
   if (!hasFilters) fail('MISSING_FILTER', 'delete requires at least one filter');
   const where = compileWhere(q.filters, schema, table, p);
-  return { text: `delete from ${t} t0${where}${compileReturning(q, schema, table)}`, values: p.values, shape: 'rows' };
+  return { text: withReturning(`delete from ${t} t0${where}`, q, schema, table), values: p.values, shape: 'rows' };
 }
 
 export function compileQuery(q: QueryRequest, schema: Schema): CompiledQuery {

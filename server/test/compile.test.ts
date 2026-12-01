@@ -292,8 +292,50 @@ test('update and delete without filters are rejected', () => {
   rejects({ table: 'jobs', action: 'delete', filters: [] }, 400, 'MISSING_FILTER');
 });
 
-test('returning with embeds is unsupported', () => {
-  rejects({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 1 }], returning: '*, customers(name)' }, 400, 'UNSUPPORTED');
+const EMBED_CUSTOMER = `(select json_build_object('name', t1."name") from "customers" t1 where t1."id" = m."customer_id") as "customers"`;
+
+test('insert with returning embeds wraps the insert in a CTE', () => {
+  const q = c({ table: 'jobs', action: 'insert', values: { customer_id: 'c', status: 'open' }, returning: '*, customers(name)', single: 'one' });
+  assert.deepEqual(q, {
+    text: `with m as (insert into "jobs" ("customer_id", "status") values ($1, $2) returning *) select m.*, ${EMBED_CUSTOMER} from m`,
+    values: ['c', 'open'],
+    shape: 'rows',
+  });
+  assert.equal(
+    c({ table: 'jobs', action: 'insert', values: {}, returning: '*, customers(name)' }).text,
+    `with m as (insert into "jobs" default values returning *) select m.*, ${EMBED_CUSTOMER} from m`,
+  );
+});
+
+test('update with returning embeds keeps param numbering', () => {
+  const q = c({
+    table: 'jobs',
+    action: 'update',
+    values: { status: 'done' },
+    filters: [{ col: 'id', op: 'eq', value: 'x' }],
+    returning: '*, customers(name)',
+  });
+  assert.deepEqual(q, {
+    text: `with m as (update "jobs" t0 set "status" = $1 where t0."id" = $2 returning *) select m.*, ${EMBED_CUSTOMER} from m`,
+    values: ['done', 'x'],
+    shape: 'rows',
+  });
+});
+
+test('delete with returning embeds; listed columns and many-embeds correlate to m', () => {
+  const q = c({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 1 }], returning: '*, customers(name)' });
+  assert.deepEqual(q, {
+    text: `with m as (delete from "jobs" t0 where t0."id" = $1 returning *) select m.*, ${EMBED_CUSTOMER} from m`,
+    values: [1],
+    shape: 'rows',
+  });
+  assert.equal(
+    c({ table: 'customers', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 'c' }], returning: 'id, jobs(*)' }).text,
+    'with m as (delete from "customers" t0 where t0."id" = $1 returning *) select m."id", ' +
+      `coalesce((select json_agg(row_to_json(t1)) from "jobs" t1 where t1."customer_id" = m."id"), '[]'::json) as "jobs" from m`,
+  );
+  rejects({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 1 }], returning: 'id, customers(secret)' }, 400, 'UNKNOWN_COLUMN');
+  rejects({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 1 }], returning: 'id, nope(id)' }, 400, 'UNKNOWN_RELATION');
 });
 
 test('select is ignored on mutations; empty filters/order and head:false are tolerated', () => {
