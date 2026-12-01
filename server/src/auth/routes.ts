@@ -5,7 +5,7 @@ import { HttpError, type Router } from '../http/router.ts';
 import { clearSessionCookie, sessionCookie } from '../http/cookies.ts';
 import { verifyPassword } from './passwords.ts';
 import { createSession, deleteSession } from './sessions.ts';
-import { isLoginBlocked, recordLoginAttempt } from './rateLimit.ts';
+import { markAttemptSucceeded, reserveLoginAttempt } from './rateLimit.ts';
 
 // Compared against when the email is unknown so both failure paths cost one bcrypt compare.
 const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 12);
@@ -21,7 +21,8 @@ export function registerAuthRoutes(r: Router, deps: { db: Db; config: Config; no
     }
     const email = body.email.trim().toLowerCase();
 
-    if (await isLoginBlocked(db, email, ctx.ip, now())) {
+    const attempt = await reserveLoginAttempt(db, email, ctx.ip, now());
+    if (attempt.blocked) {
       throw new HttpError(429, 'TOO_MANY_ATTEMPTS', 'Too many failed attempts. Try again later.');
     }
 
@@ -32,11 +33,10 @@ export function registerAuthRoutes(r: Router, deps: { db: Db; config: Config; no
     const user = rows[0];
     const ok = await verifyPassword(body.password, user?.password_hash ?? DUMMY_HASH);
     if (!user || !ok) {
-      await recordLoginAttempt(db, email, ctx.ip, false);
       throw new HttpError(401, 'INVALID_LOGIN', 'Invalid email or password');
     }
 
-    await recordLoginAttempt(db, email, ctx.ip, true);
+    await markAttemptSucceeded(db, attempt.id);
     const { token } = await createSession(db, user.id, now());
     return {
       status: 200,

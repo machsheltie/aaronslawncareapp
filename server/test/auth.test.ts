@@ -175,3 +175,12 @@ test('deleting the user cascades to sessions', async () => {
   const { rows } = await db.query<{ n: string }>('select count(*)::text as n from sessions');
   assert.equal(rows[0].n, '0');
 });
+
+test('parallel wrong-password burst cannot exceed the per-email cap', async () => {
+  const { base } = await setup();
+  const results = await Promise.all(Array.from({ length: 10 }, () => login(base, EMAIL, 'bad', '7.7.7.7')));
+  const statuses = results.map((r) => r.status);
+  assert.ok(statuses.filter((s) => s === 401).length <= 5, statuses.join(','));
+  assert.equal(statuses.filter((s) => s === 401 || s === 429).length, 10);
+  assert.equal((await login(base, EMAIL, PASSWORD, '7.7.7.7')).status, 429);
+});
