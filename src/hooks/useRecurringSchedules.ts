@@ -80,35 +80,8 @@ export function usePauseSchedule() {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: async ({ id, pause, reason }: { id: string; pause: boolean; reason?: string }) => {
-      if (pause) {
-        // Cancel the visits first. If that fails, the schedule is left running (and the error is
-        // shown) rather than "paused" with its visits still on My Day. Cancelled, not deleted.
-        await cancelFutureVisits(id)
-        const { error } = await api
-          .from('recurring_schedules')
-          .update({ paused_at: new Date().toISOString(), pause_reason: reason || null, is_active: false })
-          .eq('id', id)
-        if (error) throw error
-        return
-      }
-
-      const { error } = await api
-        .from('recurring_schedules')
-        .update({ paused_at: null, pause_reason: null, is_active: true })
-        .eq('id', id)
-      if (error) throw error
-
-      // Resuming: generate the visits still to come. Visits the pause cancelled stay cancelled (no
-      // column marks them apart from ones cancelled by hand), so the generator, which never
-      // re-creates a cancelled visit, only fills in dates after the last generated one.
-      const { data: schedule } = await api
-        .from('recurring_schedules')
-        .select('*')
-        .eq('id', id)
-        .single()
-      if (schedule) await generateOrDefer(schedule as RecurringSchedule)
-    },
+    mutationFn: ({ id, pause, reason }: { id: string; pause: boolean; reason?: string }) =>
+      pause ? pauseSchedule(id, reason) : resumeSchedule(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['recurring_schedules'] })
       queryClient.invalidateQueries({ queryKey: ['jobs'] })
@@ -116,47 +89,81 @@ export function usePauseSchedule() {
   })
 }
 
+/** Pauses a schedule: cancels its visits still to come, then marks it paused. Throws on failure. */
+export async function pauseSchedule(id: string, reason?: string) {
+  // Cancel the visits first. If that fails, the schedule is left running (and the error is
+  // shown) rather than "paused" with its visits still on My Day. Cancelled, not deleted.
+  await cancelFutureVisits(id)
+  const { error } = await api
+    .from('recurring_schedules')
+    .update({ paused_at: new Date().toISOString(), pause_reason: reason || null, is_active: false })
+    .eq('id', id)
+  if (error) throw error
+}
+
+/** Resumes a paused schedule and generates its upcoming visits. Throws if it cannot be resumed. */
+export async function resumeSchedule(id: string) {
+  const { error } = await api
+    .from('recurring_schedules')
+    .update({ paused_at: null, pause_reason: null, is_active: true })
+    .eq('id', id)
+  if (error) throw error
+
+  // Resuming: generate the visits still to come. Visits the pause cancelled stay cancelled (no
+  // column marks them apart from ones cancelled by hand), so the generator, which never
+  // re-creates a cancelled visit, only fills in dates after the last generated one.
+  const { data: schedule } = await api
+    .from('recurring_schedules')
+    .select('*')
+    .eq('id', id)
+    .single()
+  if (schedule) await generateOrDefer(schedule as RecurringSchedule)
+}
+
 export function useSkipWeek(options?: MutationNetworkOptions) {
   const queryClient = useQueryClient()
 
   return useMutation({
     ...options,
-    mutationFn: async ({ scheduleId, skipDate, reason }: { scheduleId: string; skipDate: string; reason?: string }) => {
-      // Add skip record. A 23505 unique violation means this date was already skipped
-      // (a retry), which is the state we want, so carry on and make sure the job is cancelled.
-      const { error: skipError } = await api
-        .from('schedule_skips')
-        .insert({ recurring_schedule_id: scheduleId, skip_date: skipDate, reason: reason || null })
-      if (skipError && (skipError as { code?: unknown }).code !== '23505') throw skipError
-
-      // Cancel the job for that date if it exists. Keep its notes (gate codes, dog warnings)
-      // and add the skip line after them.
-      const skipLine = `Skipped: ${reason || 'No reason given'}`
-      const { data: found, error: findError } = await api
-        .from('jobs')
-        .select('id, notes')
-        .eq('recurring_schedule_id', scheduleId)
-        .eq('scheduled_date', skipDate)
-        .eq('status', 'scheduled')
-      if (findError) throw findError
-
-      for (const job of (found ?? []) as { id: string; notes: string | null }[]) {
-        const { error: jobError } = await api
-          .from('jobs')
-          .update({ status: 'cancelled', notes: job.notes ? `${job.notes}
-${skipLine}` : skipLine })
-          .eq('id', job.id)
-          .eq('recurring_schedule_id', scheduleId)
-          .eq('scheduled_date', skipDate)
-          .eq('status', 'scheduled')
-        if (jobError) throw jobError
-      }
-    },
+    mutationFn: skipScheduleDate,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['recurring_schedules'] })
       queryClient.invalidateQueries({ queryKey: ['jobs'] })
     },
   })
+}
+
+/** Skips one date of a schedule: records the skip and cancels that date's visit. Throws on failure. */
+export async function skipScheduleDate({ scheduleId, skipDate, reason }: { scheduleId: string; skipDate: string; reason?: string }) {
+  // Add skip record. A 23505 unique violation means this date was already skipped
+  // (a retry), which is the state we want, so carry on and make sure the job is cancelled.
+  const { error: skipError } = await api
+    .from('schedule_skips')
+    .insert({ recurring_schedule_id: scheduleId, skip_date: skipDate, reason: reason || null })
+  if (skipError && (skipError as { code?: unknown }).code !== '23505') throw skipError
+
+  // Cancel the job for that date if it exists. Keep its notes (gate codes, dog warnings)
+  // and add the skip line after them.
+  const skipLine = `Skipped: ${reason || 'No reason given'}`
+  const { data: found, error: findError } = await api
+    .from('jobs')
+    .select('id, notes')
+    .eq('recurring_schedule_id', scheduleId)
+    .eq('scheduled_date', skipDate)
+    .eq('status', 'scheduled')
+  if (findError) throw findError
+
+  for (const job of (found ?? []) as { id: string; notes: string | null }[]) {
+    const { error: jobError } = await api
+      .from('jobs')
+      .update({ status: 'cancelled', notes: job.notes ? `${job.notes}
+${skipLine}` : skipLine })
+      .eq('id', job.id)
+      .eq('recurring_schedule_id', scheduleId)
+      .eq('scheduled_date', skipDate)
+      .eq('status', 'scheduled')
+    if (jobError) throw jobError
+  }
 }
 
 export function useDeleteRecurringSchedule() {
