@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/app.ts';
 import { HttpError } from '../src/http/router.ts';
 import { sessionCookie, clearSessionCookie, parseCookies } from '../src/http/cookies.ts';
-import { loadConfig } from '../src/config.ts';
+import { featureSummary, loadConfig } from '../src/config.ts';
 import type { Db } from '../src/db.ts';
 
 const ORIGIN = 'https://app.example';
@@ -251,4 +251,26 @@ test('loadConfig normalizes APP_ORIGIN to a bare origin', () => {
   for (const bad of ['garbage', 'x.netlify.app', 'ftp://x.netlify.app', 'https://x.netlify.app/app', 'https://x.netlify.app/?a=1', 'https://x.netlify.app/#h', 'https://x.netlify.app?', 'https://u:p@x.netlify.app']) {
     assert.throws(() => origin(bad), /APP_ORIGIN must be an http\(s\) origin/, bad);
   }
+});
+
+test('featureSummary names each optional feature on/off and never a secret', () => {
+  const base = { DATABASE_URL: 'postgres://u:dbpass@h/db', APP_ORIGIN: 'https://app.example' };
+  assert.equal(featureSummary(loadConfig(base)), 'features: storage=off stripe=off webhook=off photoLinks=off');
+  const full = {
+    ...base,
+    S3_ENDPOINT: 'https://t3.storageapi.dev',
+    S3_BUCKET: 'bkt',
+    S3_ACCESS_KEY_ID: 'AKIDSECRET',
+    S3_SECRET_ACCESS_KEY: 's3-secret',
+    STRIPE_SECRET_KEY: 'sk_test_secret',
+    STRIPE_WEBHOOK_SECRET: 'whsec_secret',
+    PHOTO_LINK_SECRET: 'link-secret',
+  };
+  const line = featureSummary(loadConfig(full));
+  assert.equal(line, 'features: storage=on stripe=on webhook=on photoLinks=on');
+  assert.equal(
+    featureSummary(loadConfig({ ...base, STRIPE_SECRET_KEY: 'sk_test_secret' })),
+    'features: storage=off stripe=on webhook=off photoLinks=off',
+  );
+  for (const secret of Object.values(full)) assert.ok(!line.includes(secret), secret);
 });

@@ -1,6 +1,6 @@
 import http from 'node:http';
 import Stripe from 'stripe';
-import { loadConfig } from './config.ts';
+import { featureSummary, loadConfig } from './config.ts';
 import { createPgDb } from './db.ts';
 import { runMigrations } from './migrate.ts';
 import { createApp } from './app.ts';
@@ -13,6 +13,7 @@ import { registerStripeRoutes } from './stripe/routes.ts';
 import { createShutdown } from './shutdown.ts';
 
 const config = loadConfig(process.env);
+console.log(featureSummary(config));
 const db = createPgDb(config.databaseUrl);
 await runMigrations(db, new URL('../migrations/', import.meta.url));
 const schema = await loadSchema(db, QUERYABLE_TABLES);

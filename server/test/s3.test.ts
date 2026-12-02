@@ -165,3 +165,21 @@ test('remove sends DELETE and tolerates 404; failures reject without leaking sec
     return true;
   });
 });
+
+test('head is a signed HEAD: 200 is true, 404 is false, anything else rejects', async () => {
+  const fake = await fakeS3((req) => (req.url!.includes('gone') ? 404 : req.url!.includes('boom') ? 403 : 200));
+  const s3 = createS3({ ...RAILWAY, endpoint: fake.endpoint });
+  assert.equal(await s3.head('job-photos/abc/1-before.jpg'), true);
+  assert.equal(await s3.head('job-photos/gone.jpg'), false);
+  await assert.rejects(s3.head('job-photos/boom.jpg'), (err: Error) => {
+    assert.match(err.message, /HEAD failed with status 403/);
+    assert.ok(!err.message.includes('shh'));
+    return true;
+  });
+  assert.deepEqual(
+    fake.seen.map((s) => `${s.method} ${s.url}`),
+    ['HEAD /bkt/job-photos/abc/1-before.jpg', 'HEAD /bkt/job-photos/gone.jpg', 'HEAD /bkt/job-photos/boom.jpg'],
+  );
+  assert.match(String(fake.seen[0].headers.authorization), /^AWS4-HMAC-SHA256 Credential=AKID\/\d{8}\/auto\/s3\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, /);
+  assert.equal(fake.seen[0].headers['x-amz-content-sha256'], sha256Hex(''));
+});

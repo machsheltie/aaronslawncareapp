@@ -48,9 +48,9 @@ export function registerStorageRoutes(r: Router, deps: { db: Db; config: Config;
   }
 
   // Bucket failures become 502; only the status/message is logged, never a URL or credential.
-  async function bucketCall(fn: () => Promise<void>): Promise<void> {
+  async function bucketCall<T>(fn: () => Promise<T>): Promise<T> {
     try {
-      await fn();
+      return await fn();
     } catch (err) {
       console.error('storage request failed:', err instanceof Error ? err.message : 'unknown error');
       throw new HttpError(502, 'STORAGE_ERROR', 'Storage request failed');
@@ -58,7 +58,8 @@ export function registerStorageRoutes(r: Router, deps: { db: Db; config: Config;
   }
 
   // Signing needs a DB row that holds the path, so the bucket is never asked about a key the
-  // app does not know (e.g. a file lost in the Supabase pause gives a clean 404).
+  // app does not know. Only then is the bucket asked (HEAD) whether the file is really there:
+  // a row whose file was lost in the Supabase pause gives a clean 404, not a link to a 404.
   async function pathIsLive(bucket: string, path: string): Promise<boolean> {
     const sql =
       bucket === 'job-photos'
@@ -96,8 +97,10 @@ export function registerStorageRoutes(r: Router, deps: { db: Db; config: Config;
         throw new HttpError(400, 'BAD_EXPIRES', 'expiresIn must be a positive number of seconds');
       }
       if (!(await pathIsLive(bucket, path))) throw notFound();
+      const key = objectKey(bucket, path);
+      if (!(await bucketCall(() => store.head(key)))) throw notFound();
       const seconds = Math.min(MAX_LINK_SECONDS, Math.floor(expiresIn));
-      return { status: 200, json: { data: { signedUrl: store.presignGet(objectKey(bucket, path), seconds) } } };
+      return { status: 200, json: { data: { signedUrl: store.presignGet(key, seconds) } } };
     },
     { auth: true },
   );
@@ -136,7 +139,9 @@ export function registerStorageRoutes(r: Router, deps: { db: Db; config: Config;
       [id],
     );
     if (rows.length === 0) throw notFound();
-    const location = store.presignGet(objectKey('job-photos', rows[0].storage_path), MAX_LINK_SECONDS);
+    const key = objectKey('job-photos', rows[0].storage_path);
+    if (!(await bucketCall(() => store.head(key)))) throw notFound();
+    const location = store.presignGet(key, MAX_LINK_SECONDS);
     return { status: 302, headers: { Location: location } };
   });
 }

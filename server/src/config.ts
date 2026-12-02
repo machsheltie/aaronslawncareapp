@@ -71,3 +71,15 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
       : null,
   };
 }
+
+/** One boot-log line saying which optional features are configured. Never includes a secret. */
+export function featureSummary(config: Config): string {
+  const flag = (on: boolean) => (on ? 'on' : 'off');
+  const parts = [
+    `storage=${flag(config.storage !== null)}`,
+    `stripe=${flag(config.stripe !== null)}`,
+    `webhook=${flag(config.stripe?.webhookSecret != null)}`,
+    `photoLinks=${flag(config.photoLinkSecret !== null)}`,
+  ];
+  return `features: ${parts.join(' ')}`;
+}

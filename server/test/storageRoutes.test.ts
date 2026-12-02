@@ -36,13 +36,15 @@ type Seen = { method: string; url: string; contentType: string | undefined; byte
 
 async function fakeS3() {
   const seen: Seen[] = [];
-  const state = { failWith: 0 };
+  // `missing`: object URLs (e.g. '/test-bucket/job-photos/a.jpg') the bucket answers 404 for.
+  const state = { failWith: 0, missing: new Set<string>() };
   const endpoint = await listen(
     http.createServer(async (req, res) => {
       let bytes = 0;
       for await (const c of req) bytes += (c as Buffer).length;
       seen.push({ method: req.method!, url: req.url!, contentType: req.headers['content-type'], bytes });
-      res.writeHead(state.failWith || (req.method === 'DELETE' ? 204 : 200));
+      const missing = req.method === 'HEAD' && state.missing.has(req.url!);
+      res.writeHead(state.failWith || (missing ? 404 : req.method === 'DELETE' ? 204 : 200));
       res.end();
     }),
   );
@@ -191,7 +193,7 @@ test('an upload past 6,000,000 bytes is 413 and never reaches the bucket', async
   assert.deepEqual(fake.seen.map((s) => `${s.url} ${s.bytes}`), ['/test-bucket/job-photos/abc/max.jpg 6000000']);
 });
 
-test('sign needs a live DB row for the path; a missing one is 404 and the bucket is never asked', async () => {
+test('sign needs a live DB row for the path; a missing one is 404 and the bucket is never asked about it', async () => {
   const { db, fake, sign } = await setup();
   await insertPhoto(db, 'abc/1-before.jpg');
   await insertPhoto(db, 'abc/2-after.jpg', true);
@@ -222,7 +224,57 @@ test('sign needs a live DB row for the path; a missing one is 404 and the bucket
     assert.equal(res.status, 400, String(expiresIn));
     assert.equal(res.json.error.code, 'BAD_EXPIRES', String(expiresIn));
   }
-  assert.deepEqual(fake.seen, []);
+  // Only the paths the DB holds were checked in the bucket (one HEAD per signed link).
+  assert.deepEqual(fake.seen.map((s) => `${s.method} ${s.url}`), [
+    'HEAD /test-bucket/job-photos/abc/1-before.jpg',
+    'HEAD /test-bucket/job-photos/abc/1-before.jpg',
+    'HEAD /test-bucket/receipts/receipts/9.jpg',
+  ]);
+});
+
+test('a DB row whose file is missing from the bucket: sign and the photo link are 404', async () => {
+  const { db, fake, sign, photoLink } = await setup();
+  const id = await insertPhoto(db, 'lost/1-before.jpg');
+  await db.query(`insert into expenses (date, amount, category, receipt_path) values ('2026-11-30', 12.5, 'fuel', 'receipts/lost.jpg')`);
+  fake.state.missing.add('/test-bucket/job-photos/lost/1-before.jpg');
+  fake.state.missing.add('/test-bucket/receipts/receipts/lost.jpg');
+
+  for (const body of [
+    { bucket: 'job-photos', path: 'lost/1-before.jpg', expiresIn: 60 },
+    { bucket: 'receipts', path: 'receipts/lost.jpg', expiresIn: 60 },
+  ]) {
+    const res = await sign(body);
+    assert.equal(res.status, 404, body.path);
+    assert.deepEqual(res.json, { error: { code: 'NOT_FOUND', message: 'Not found' } }, body.path);
+  }
+  const link = await photoLink(`id=${id}&sig=${photoLinkSig(SECRET, id)}`);
+  assert.equal(link.status, 404);
+  assert.equal(link.headers.get('location'), null);
+  assert.deepEqual(await link.json(), { error: { code: 'NOT_FOUND', message: 'Not found' } });
+  assert.deepEqual(fake.seen.map((s) => `${s.method} ${s.url}`), [
+    'HEAD /test-bucket/job-photos/lost/1-before.jpg',
+    'HEAD /test-bucket/receipts/receipts/lost.jpg',
+    'HEAD /test-bucket/job-photos/lost/1-before.jpg',
+  ]);
+
+  // Once the file is back (re-uploaded), the same row signs and redirects.
+  fake.state.missing.clear();
+  assert.equal((await sign({ bucket: 'job-photos', path: 'lost/1-before.jpg', expiresIn: 60 })).status, 200);
+  assert.equal((await photoLink(`id=${id}&sig=${photoLinkSig(SECRET, id)}`)).status, 302);
+});
+
+test('a bucket failure on the existence check is 502, not a link', async () => {
+  const { db, fake, sign, photoLink } = await setup();
+  const id = await insertPhoto(db, 'abc/1-before.jpg');
+  const logged = mock.method(console, 'error', () => {});
+  fake.state.failWith = 500;
+  const signed = await sign({ bucket: 'job-photos', path: 'abc/1-before.jpg', expiresIn: 60 });
+  const link = await photoLink(`id=${id}&sig=${photoLinkSig(SECRET, id)}`);
+  logged.mock.restore();
+  assert.equal(signed.status, 502);
+  assert.equal(signed.json.error.code, 'STORAGE_ERROR');
+  assert.equal(link.status, 502);
+  assert.equal(link.headers.get('location'), null);
 });
 
 test('remove deletes each <bucket>/<path> and replies data null', async () => {
@@ -285,7 +337,8 @@ test('photo link: valid sig redirects to a 300-second link; anything else is 404
     assert.equal(bad.headers.get('location'), null, query);
     assert.equal(((await bad.json()) as { error: { code: string } }).error.code, 'NOT_FOUND', query);
   }
-  assert.deepEqual(fake.seen, []);
+  // Only the one valid link asked the bucket whether the file exists.
+  assert.deepEqual(fake.seen.map((s) => `${s.method} ${s.url}`), ['HEAD /test-bucket/job-photos/abc/1-before.jpg']);
 });
 
 test('photoLinkSig is hex HMAC-SHA256 of the photo id', () => {

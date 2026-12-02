@@ -1,7 +1,7 @@
 /**
  * AWS Signature Version 4 for the Railway storage bucket (S3 API), with node:crypto and no SDK.
  * Ported from Equoria's s3RequestSigner.mjs (header signing, signing key), plus query-string
- * presigning (UNSIGNED-PAYLOAD) and DELETE. Only single-object PUT, DELETE and presigned GET.
+ * presigning (UNSIGNED-PAYLOAD), DELETE and HEAD. Only single-object PUT, DELETE, HEAD and presigned GET.
  *
  * Secrets never leave this module except inside a signature, and nothing here logs.
  */
@@ -140,6 +140,8 @@ export function presignUrl(
 export type S3 = {
   put(key: string, body: Buffer, contentType: string): Promise<void>;
   remove(key: string): Promise<void>;
+  /** True if the object exists (200), false if not (404); any other status throws. */
+  head(key: string): Promise<boolean>;
   presignGet(key: string, expiresSeconds: number, now?: Date): string;
 };
 
@@ -155,7 +157,7 @@ export function createS3(cfg: NonNullable<Config['storage']>, fetchImpl: typeof 
     return { host, path, url: `${endpoint.protocol}//${host}${path}` };
   }
 
-  async function send(method: 'PUT' | 'DELETE', key: string, body?: Buffer, contentType?: string): Promise<number> {
+  async function send(method: 'PUT' | 'DELETE' | 'HEAD', key: string, body?: Buffer, contentType?: string): Promise<number> {
     const t = target(key);
     const headers = signHeaders({
       ...creds,
@@ -182,6 +184,12 @@ export function createS3(cfg: NonNullable<Config['storage']>, fetchImpl: typeof 
     async remove(key) {
       const status = await send('DELETE', key);
       if ((status < 200 || status > 299) && status !== 404) throw new Error(`S3 DELETE failed with status ${status}`);
+    },
+    async head(key) {
+      const status = await send('HEAD', key);
+      if (status === 404) return false;
+      if (status < 200 || status > 299) throw new Error(`S3 HEAD failed with status ${status}`);
+      return true;
     },
     presignGet(key, expiresSeconds, now = new Date()) {
       const t = target(key);

@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node src/index.ts",
     "set-password": "node scripts/set-password.ts",
-    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
+    "test": "node --max-old-space-size=1536 --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
