@@ -4,7 +4,7 @@ import type { Db } from './db.ts';
 import type { Config } from './config.ts';
 import { createRouter, HttpError, type Ctx, type Reply, type Router } from './http/router.ts';
 import { readJson, readRaw } from './http/body.ts';
-import { parseCookies } from './http/cookies.ts';
+import { SESSION_COOKIE_NAME, parseCookies, sessionCookie } from './http/cookies.ts';
 
 const BODY_LIMIT = 1_000_000;
 // Longest textual IPv6 address (an IPv4-mapped one).
@@ -12,23 +12,43 @@ const MAX_IP_LENGTH = 45;
 
 const isIpLiteral = (s: string): boolean => s.length <= MAX_IP_LENGTH && isIP(s) !== 0;
 
+// What resolveUser returns: the user, plus renewed=true when the session's expiry was just pushed out
+// (sliding sessions), so the response re-issues the session cookie with a fresh 30-day lifetime.
+export type ResolvedUser = { id: string; email: string; renewed?: boolean };
+
+// Adds the renewed session cookie to a reply's headers, unless the reply already sets the session
+// cookie itself (login issues a new one, logout clears it); those win.
+function withRenewedSession(headers: Reply['headers'], renewCookie: string | undefined): Reply['headers'] {
+  if (!renewCookie) return headers;
+  const key = Object.keys(headers ?? {}).find((k) => k.toLowerCase() === 'set-cookie');
+  const existing = key === undefined ? [] : ([] as string[]).concat(headers![key]);
+  if (existing.some((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`))) return headers;
+  const rest = { ...headers };
+  if (key !== undefined) delete rest[key];
+  return { ...rest, 'Set-Cookie': [...existing, renewCookie] };
+}
+
 export function createApp(deps: {
   db: Db;
   config: Config;
-  resolveUser(token: string | undefined): Promise<Ctx['user']>;
+  resolveUser(token: string | undefined): Promise<ResolvedUser | null>;
   routes: (r: Router) => void;
 }): RequestListener {
   const router = createRouter();
   router.add('GET', '/api/health', async () => ({ status: 200, json: { ok: true } }));
   deps.routes(router);
 
-  function send(res: ServerResponse, reply: Reply, close = false): void {
+  // Per-request state the error path needs too: a renewal already written to the database must reach
+  // the browser even when the route then fails, or the cookie would lapse on its old date.
+  type RequestState = { renewCookie?: string };
+
+  function send(res: ServerResponse, reply: Reply, state: RequestState, close = false): void {
     const body = reply.json === undefined ? '' : JSON.stringify(reply.json);
     res.writeHead(reply.status, {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
       ...(close ? { Connection: 'close' } : {}),
-      ...reply.headers,
+      ...withRenewedSession(reply.headers, state.renewCookie),
     });
     res.end(body);
   }
@@ -53,7 +73,7 @@ export function createApp(deps: {
     return isIpLiteral(socketIp) ? socketIp : '';
   }
 
-  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async function handle(req: IncomingMessage, res: ServerResponse, state: RequestState): Promise<void> {
     const method = req.method ?? 'GET';
     const url = new URL(req.url ?? '/', 'http://localhost');
     const safe = method === 'GET' || method === 'HEAD';
@@ -66,24 +86,29 @@ export function createApp(deps: {
     if (!route) throw new HttpError(404, 'NOT_FOUND', 'Not found');
 
     const cookies = parseCookies(req.headers.cookie);
-    const user = await deps.resolveUser(cookies.alc_session);
+    const token = cookies[SESSION_COOKIE_NAME];
+    const resolved = await deps.resolveUser(token);
+    // Only id and email reach the route: `renewed` is this layer's business, not the reply's.
+    const user = resolved ? { id: resolved.id, email: resolved.email } : null;
+    if (resolved?.renewed && token) state.renewCookie = sessionCookie(token, deps.config.cookieSecure);
     if (route.auth && !user) throw new HttpError(401, 'UNAUTHENTICATED', 'Sign in required');
 
     let body: unknown;
     if (!safe) body = route.rawBody === undefined ? await readJson(req, BODY_LIMIT) : await readRaw(req, route.rawBody);
-    send(res, await route.handler({ req, url, ip: clientIp(req), cookies, body, user }));
+    send(res, await route.handler({ req, url, ip: clientIp(req), cookies, body, user }), state);
   }
 
   return (req, res) => {
-    handle(req, res).catch((err: unknown) => {
+    const state: RequestState = {};
+    handle(req, res, state).catch((err: unknown) => {
       if (res.headersSent) return void res.end();
       if (err instanceof HttpError) {
         // Close after errors that may leave an unread request body behind.
-        send(res, { status: err.status, json: { error: { code: err.code, message: err.message } } }, err.status === 413);
+        send(res, { status: err.status, json: { error: { code: err.code, message: err.message } } }, state, err.status === 413);
         return;
       }
       console.error(err);
-      send(res, { status: 500, json: { error: { code: 'INTERNAL', message: 'Internal server error' } } });
+      send(res, { status: 500, json: { error: { code: 'INTERNAL', message: 'Internal server error' } } }, state);
     });
   };
 }

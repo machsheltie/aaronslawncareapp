@@ -1,4 +1,5 @@
-const NAME = 'alc_session';
+export const SESSION_COOKIE_NAME = 'alc_session';
+const NAME = SESSION_COOKIE_NAME;
 const MAX_AGE = 2592000; // 30 days
 
 export function parseCookies(header: string | undefined): Record<string, string> {

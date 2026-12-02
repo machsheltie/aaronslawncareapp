@@ -5,8 +5,10 @@ import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth/passwords.ts';
-import { getSessionUser } from '../src/auth/sessions.ts';
+import { createSession, getSessionUser } from '../src/auth/sessions.ts';
 import { registerAuthRoutes } from '../src/auth/routes.ts';
+import { clearSessionCookie, sessionCookie } from '../src/http/cookies.ts';
+import type { Db } from '../src/db.ts';
 import { createTestDb } from './helpers.ts';
 
 const ORIGIN = 'https://app.example';
@@ -35,17 +37,25 @@ async function setup() {
     [EMAIL, passwordHash],
   );
   const clock = { now: new Date() };
+  // Every statement the session lookup sends, so a test can prove a request wrote nothing.
+  const sessionQueries: string[] = [];
+  const spyDb: Db = {
+    query: (text, params) => {
+      sessionQueries.push(text);
+      return db.query(text, params);
+    },
+  };
   const app = createApp({
     db,
     config,
-    resolveUser: (token) => getSessionUser(db, token, clock.now),
+    resolveUser: (token) => getSessionUser(spyDb, token, clock.now),
     routes: (r) => registerAuthRoutes(r, { db, config, now: () => clock.now }),
   });
   const server = http.createServer(app);
   servers.push(server);
   await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { db, base, clock, userId: rows[0].id };
+  return { db, base, clock, userId: rows[0].id, sessionQueries };
 }
 
 const login = (base: string, email: unknown, password: unknown, ip = '1.1.1.1') =>
@@ -183,4 +193,147 @@ test('parallel wrong-password burst cannot exceed the per-email cap', async () =
   assert.ok(statuses.filter((s) => s === 401).length <= 5, statuses.join(','));
   assert.equal(statuses.filter((s) => s === 401 || s === 429).length, 10);
   assert.equal((await login(base, EMAIL, PASSWORD, '7.7.7.7')).status, 429);
+});
+
+const DAY_MS = 86_400_000;
+const FIXED_NOW = new Date('2026-12-02T15:00:00.000Z');
+
+async function expiresAtOf(db: Db, token: string): Promise<number> {
+  const { rows } = await db.query<{ expires_at: Date }>('select expires_at from sessions where token_hash = $1', [
+    createHash('sha256').update(token).digest('hex'),
+  ]);
+  return new Date(rows[0].expires_at).getTime();
+}
+
+const cookieFor = (token: string) => `alc_session=${encodeURIComponent(token)}`;
+const writesIn = (queries: string[]) => queries.filter((q) => !/^\s*select\b/i.test(q));
+
+test('sliding session: a session created 25 days ago is extended to now + 30 days when used', async () => {
+  const { db, base, clock, userId } = await setup();
+  clock.now = FIXED_NOW;
+  const { token } = await createSession(db, userId, new Date(FIXED_NOW.getTime() - 25 * DAY_MS));
+
+  const res = await session(base, cookieFor(token));
+  assert.equal(res.status, 200);
+  assert.equal(((await res.json()) as { user: { email: string } }).user.email, EMAIL);
+  assert.equal(await expiresAtOf(db, token), FIXED_NOW.getTime() + 30 * DAY_MS);
+});
+
+test('sliding session: the extending response re-issues the session cookie exactly as sessionCookie() builds it', async () => {
+  const { db, base, clock, userId } = await setup();
+  clock.now = FIXED_NOW;
+  const { token } = await createSession(db, userId, new Date(FIXED_NOW.getTime() - 25 * DAY_MS));
+
+  const res = await session(base, cookieFor(token));
+  assert.equal(res.status, 200);
+  const setCookie = res.headers.getSetCookie();
+  assert.deepEqual(setCookie, [sessionCookie(token, config.cookieSecure)]);
+  assert.match(setCookie[0], /; HttpOnly/);
+  assert.match(setCookie[0], /; SameSite=Strict/);
+  assert.match(setCookie[0], /; Secure/);
+  assert.match(setCookie[0], /; Max-Age=2592000(;|$)/); // 30 days
+});
+
+test('sliding session: a session created 10 days ago is not extended and nothing is written', async () => {
+  const { db, base, clock, userId, sessionQueries } = await setup();
+  clock.now = FIXED_NOW;
+  const createdAt = new Date(FIXED_NOW.getTime() - 10 * DAY_MS);
+  const { token } = await createSession(db, userId, createdAt);
+  sessionQueries.length = 0;
+
+  const res = await session(base, cookieFor(token));
+  assert.equal(res.status, 200);
+  assert.equal(await expiresAtOf(db, token), createdAt.getTime() + 30 * DAY_MS);
+  assert.equal(res.headers.get('set-cookie'), null);
+  assert.ok(sessionQueries.length > 0, 'the session lookup ran');
+  assert.deepEqual(writesIn(sessionQueries), []);
+});
+
+test('sliding session: an expired session still gets 401 and is not extended', async () => {
+  const { db, base, clock, userId, sessionQueries } = await setup();
+  clock.now = FIXED_NOW;
+  const createdAt = new Date(FIXED_NOW.getTime() - 31 * DAY_MS);
+  const { token } = await createSession(db, userId, createdAt);
+  sessionQueries.length = 0;
+
+  const res = await session(base, cookieFor(token));
+  assert.equal(res.status, 401);
+  assert.equal(((await res.json()) as { error: { code: string } }).error.code, 'UNAUTHENTICATED');
+  assert.equal(await expiresAtOf(db, token), createdAt.getTime() + 30 * DAY_MS);
+  assert.equal(res.headers.get('set-cookie'), null);
+  assert.deepEqual(writesIn(sessionQueries), []);
+});
+
+test('sliding session: extends with just under 7 days left, not with exactly 7', async () => {
+  const { db, base, clock, userId } = await setup();
+  clock.now = FIXED_NOW;
+  const exactly7 = await createSession(db, userId, new Date(FIXED_NOW.getTime() - 23 * DAY_MS));
+  const under7 = await createSession(db, userId, new Date(FIXED_NOW.getTime() - 23 * DAY_MS - 1000));
+
+  const a = await session(base, cookieFor(exactly7.token));
+  assert.equal(a.status, 200);
+  assert.equal(a.headers.get('set-cookie'), null);
+  assert.equal(await expiresAtOf(db, exactly7.token), FIXED_NOW.getTime() + 7 * DAY_MS);
+
+  const b = await session(base, cookieFor(under7.token));
+  assert.equal(b.status, 200);
+  assert.deepEqual(b.headers.getSetCookie(), [sessionCookie(under7.token, config.cookieSecure)]);
+  assert.equal(await expiresAtOf(db, under7.token), FIXED_NOW.getTime() + 30 * DAY_MS);
+});
+
+test('sliding session: an active user is never logged out across 90 days of use every 5 days', async () => {
+  const { base, clock } = await setup();
+  clock.now = FIXED_NOW;
+  let cookie = cookieOf(await login(base, EMAIL, PASSWORD));
+  for (let day = 5; day <= 90; day += 5) {
+    clock.now = new Date(FIXED_NOW.getTime() + day * DAY_MS);
+    const res = await session(base, cookie);
+    assert.equal(res.status, 200, `day ${day}`);
+    const renewed = res.headers.getSetCookie()[0];
+    if (renewed) cookie = renewed.split(';')[0];
+  }
+});
+
+test('sliding session: the renewed cookie is sent even when the route replies with an error', async () => {
+  const { db, base, clock, userId } = await setup();
+  clock.now = FIXED_NOW;
+  const { token } = await createSession(db, userId, new Date(FIXED_NOW.getTime() - 25 * DAY_MS));
+  // The bad login body is rejected after the user was resolved (and the session extended), so the
+  // browser must still learn the new expiry or its cookie would lapse on the old date.
+  const res = await fetch(base + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: ORIGIN, cookie: cookieFor(token) },
+    body: JSON.stringify({ email: '' }),
+  });
+  assert.equal(res.status, 400);
+  assert.deepEqual(res.headers.getSetCookie(), [sessionCookie(token, config.cookieSecure)]);
+  assert.equal(await expiresAtOf(db, token), FIXED_NOW.getTime() + 30 * DAY_MS);
+});
+
+test('sliding session: logout with a near-expiry session sends only the clearing cookie', async () => {
+  const { db, base, clock, userId } = await setup();
+  clock.now = FIXED_NOW;
+  const { token } = await createSession(db, userId, new Date(FIXED_NOW.getTime() - 25 * DAY_MS));
+  const out = await fetch(base + '/api/auth/logout', {
+    method: 'POST',
+    headers: { origin: ORIGIN, cookie: cookieFor(token) },
+  });
+  assert.equal(out.status, 200);
+  assert.deepEqual(out.headers.getSetCookie(), [clearSessionCookie(config.cookieSecure)]);
+  assert.equal((await session(base, cookieFor(token))).status, 401);
+});
+
+test('sliding session: a fresh login over a near-expiry session sends only the new session cookie', async () => {
+  const { db, base, clock, userId } = await setup();
+  clock.now = FIXED_NOW;
+  const { token } = await createSession(db, userId, new Date(FIXED_NOW.getTime() - 25 * DAY_MS));
+  const res = await fetch(base + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: ORIGIN, cookie: cookieFor(token) },
+    body: JSON.stringify({ email: EMAIL, password: PASSWORD }),
+  });
+  assert.equal(res.status, 200);
+  const sessionCookies = res.headers.getSetCookie().filter((c) => c.startsWith('alc_session='));
+  assert.equal(sessionCookies.length, 1);
+  assert.notEqual(sessionCookies[0].split(';')[0], cookieFor(token));
 });

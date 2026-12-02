@@ -2,6 +2,13 @@
 
 Node 24 API behind the Netlify `/api/*` proxy. Tests: `npm test` (serial, 1.5 GB heap cap). Types: `npm run typecheck`.
 
+## Sessions
+
+- A login creates a session that lasts 30 days. The `alc_session` cookie is `HttpOnly`, `Secure`, `SameSite=Strict`, `Max-Age` 30 days.
+- **Sliding.** When a valid session with less than 7 days left is used, its expiry is moved to now + 30 days and the response re-issues the `alc_session` cookie (same token, same flags, a fresh 30 days). With more than 7 days left nothing is written, so most requests stay read-only. Someone who uses the app at least once every 23 days is never logged out.
+- The renewed cookie goes out even when the route itself then fails. A reply that sets the session cookie itself (login, logout) is left alone.
+- An expired session gets 401 and is never extended. The app then sends the user to `/login` and returns them to the page they were on after they sign in.
+
 ## Login hardening
 
 ### `TRUSTED_DEVICE_SECRET`

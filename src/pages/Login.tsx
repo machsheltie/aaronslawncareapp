@@ -1,18 +1,30 @@
 import { useState } from 'react'
-import { Navigate } from 'react-router-dom'
+import { Navigate, useLocation } from 'react-router-dom'
 import { useAuth } from '@/components/providers/AuthProvider'
+
+/**
+ * Where to go after signing in: the page ProtectedRoute sent him away from (state.from), with its
+ * query and hash, or '/' when there is none. Only an in-app path is accepted ('/x', never '//host').
+ */
+function returnPath(state: unknown): string {
+  const from = (state as { from?: { pathname?: unknown; search?: unknown; hash?: unknown } } | null)?.from
+  const pathname = from?.pathname
+  if (typeof pathname !== 'string' || !/^\/(?![/\\])/.test(pathname) || pathname === '/login') return '/'
+  const search = typeof from?.search === 'string' ? from.search : ''
+  const hash = typeof from?.hash === 'string' ? from.hash : ''
+  return pathname + search + hash
+}
 
 export default function Login() {
   const { user, signIn, loading } = useAuth()
+  const location = useLocation()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  const [rememberMe, setRememberMe] = useState(true)
-
-  // Already logged in — redirect to dashboard
+  // Signed in (just now, or already): back to where he was, else My Day.
   if (user && !loading) {
-    return <Navigate to="/" replace />
+    return <Navigate to={returnPath(location.state)} replace />
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -81,19 +93,6 @@ export default function Login() {
                 className="w-full px-3 py-2 bg-green-50/50 border border-green-200 rounded-md shadow-[inset_0_1px_4px_rgba(45,80,22,0.12)] focus:outline-none focus:ring-2 focus:ring-brand-green focus:border-transparent"
                 placeholder="Enter your password"
               />
-            </div>
-
-            <div className="flex items-center">
-              <input
-                id="remember"
-                type="checkbox"
-                checked={rememberMe}
-                onChange={(e) => setRememberMe(e.target.checked)}
-                className="h-4 w-4 text-brand-green border-gray-300 rounded focus:ring-brand-green"
-              />
-              <label htmlFor="remember" className="ml-2 text-sm text-gray-600">
-                Remember me
-              </label>
             </div>
 
             <button
