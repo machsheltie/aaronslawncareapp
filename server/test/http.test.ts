@@ -111,6 +111,25 @@ test('client IP honours trustedProxyHops, short lists and missing header', async
   assert.match(await ipOf(await start(1)), /127\.0\.0\.1/);
 });
 
+test("behind the Netlify proxy the client IP comes from x-nf-client-connection-ip", async () => {
+  // Netlify's /api/* proxy sends X-Forwarded-For as "<netlify egress>, <railway edge>" and the
+  // visitor's address only in x-nf-client-connection-ip (observed in production, 2026-12-02).
+  const base = await start(1);
+  const res = await fetch(base + '/api/echo', {
+    method: 'POST',
+    headers: {
+      origin: ORIGIN,
+      'content-type': 'application/json',
+      'x-forwarded-for': '34.197.1.2, 152.233.3.4',
+      'x-nf-client-connection-ip': ' 104.12.5.6 ',
+    },
+    body: '{}',
+  });
+  assert.equal(((await res.json()) as any).ip, '104.12.5.6');
+  // Without the Netlify header (a direct request), X-Forwarded-For still decides.
+  assert.equal(await ipOf(base, '6.6.6.6, 1.2.3.4'), '1.2.3.4');
+});
+
 test('oversized body is 413', async () => {
   const base = await start();
   const res = await post(base, '/api/echo', 'x'.repeat(1_000_001), ORIGIN);

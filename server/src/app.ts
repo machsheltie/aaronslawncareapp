@@ -29,6 +29,11 @@ export function createApp(deps: {
   }
 
   function clientIp(req: IncomingMessage): string {
+    // Netlify's /api/* proxy puts only its own egress and Railway's edge in X-Forwarded-For;
+    // the visitor's address arrives in x-nf-client-connection-ip. Like X-Forwarded-For, a
+    // direct caller can forge it; the per-email login limit holds either way.
+    const nf = req.headers['x-nf-client-connection-ip'];
+    if (typeof nf === 'string' && nf.trim()) return nf.trim();
     const xff = req.headers['x-forwarded-for'];
     const entries = (Array.isArray(xff) ? xff.join(',') : (xff ?? ''))
       .split(',')
