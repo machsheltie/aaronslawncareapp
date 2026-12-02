@@ -118,7 +118,7 @@ async function snapshot(db: TestDb) {
   return {
     invoices: await rows('select id, deleted_at, notes from invoices order by id'),
     customers: await rows('select id, archived_at, is_active, deleted_at, name from customers order by id'),
-    jobs: await rows('select id, status, notes, deleted_at, scheduled_date from jobs order by id'),
+    jobs: await rows('select id, status, notes, deleted_at, scheduled_date, cancel_reason from jobs order by id'),
     schedules: await rows('select id, is_active, paused_at from recurring_schedules order by id'),
   };
 }
@@ -340,4 +340,88 @@ test('acceptance 3: exactly the cap is allowed', async () => {
   assert.deepEqual(r, { status: 200, json: { data: null } });
   const n = await db.query<{ n: number }>(`select count(*)::int as n from jobs where recurring_schedule_id = $1 and status = 'cancelled'`, [sched]);
   assert.equal(n.rows[0].n, BULK_UPDATE_MAX_ROWS);
+});
+
+// ---- alc-a66: a pause marks the visits it cancels; resume puts back only those, by id ----
+
+const pauseBody = async (db: TestDb, sched: string) => ({
+  table: 'jobs',
+  action: 'update',
+  values: { status: 'cancelled', cancel_reason: 'paused' },
+  filters: [
+    { col: 'recurring_schedule_id', op: 'eq', value: sched },
+    { col: 'status', op: 'eq', value: 'scheduled' },
+    { col: 'scheduled_date', op: 'gte', value: await day(db, 0) },
+  ],
+});
+
+const jobsById = async (db: TestDb) =>
+  Object.fromEntries(
+    (await db.query<{ id: string; status: string; cancel_reason: string | null }>('select id, status, cancel_reason from jobs')).rows.map(
+      (j) => [j.id, { status: j.status, cancel_reason: j.cancel_reason }],
+    ),
+  );
+
+test("alc-a66: pausing (usePauseSchedule, src/hooks/useRecurringSchedules.ts) cancels that schedule's future scheduled visits with cancel_reason 'paused', nothing else", async () => {
+  const { db, s, query } = await setup();
+  const r = await query(await pauseBody(db, s.schedule));
+  assert.deepEqual(r, { status: 200, json: { data: null } });
+  const j = await jobsById(db);
+  assert.deepEqual(j[s.jobs.next], { status: 'cancelled', cancel_reason: 'paused' });
+  assert.deepEqual(j[s.jobs.later], { status: 'cancelled', cancel_reason: 'paused' });
+  assert.deepEqual(j[s.jobs.past], { status: 'scheduled', cancel_reason: null });
+  assert.deepEqual(j[s.jobs.laterDone], { status: 'completed', cancel_reason: null });
+  assert.deepEqual(j[s.jobs.bobNext], { status: 'scheduled', cancel_reason: null });
+});
+
+test('alc-a66: a bulk update may set cancel_reason only to paused, with status cancelled; any other reason, or restoring in bulk, is refused', async () => {
+  const { db, s, query } = await setup();
+  await query(await pauseBody(db, s.schedule)); // some rows to try to restore
+  const before = await snapshot(db);
+  const sched = { col: 'recurring_schedule_id', op: 'eq', value: s.schedule };
+  const scheduled = { col: 'status', op: 'eq', value: 'scheduled' };
+  const cancelled = { col: 'status', op: 'eq', value: 'cancelled' };
+  const paused = { col: 'cancel_reason', op: 'eq', value: 'paused' };
+  const cases: [string, unknown][] = [
+    ['manual reason in bulk', { values: { status: 'cancelled', cancel_reason: 'manual' }, filters: [sched, scheduled] }],
+    ['null reason in bulk', { values: { status: 'cancelled', cancel_reason: null }, filters: [sched, scheduled] }],
+    ['reason without status', { values: { cancel_reason: 'paused' }, filters: [sched, scheduled] }],
+    ['paused reason with notes', { values: { status: 'cancelled', cancel_reason: 'paused', notes: 'x' }, filters: [sched, scheduled] }],
+    ['restore in bulk', { values: { status: 'scheduled', cancel_reason: null }, filters: [sched, cancelled, paused] }],
+    ['restore status only, in bulk', { values: { status: 'scheduled' }, filters: [sched, cancelled, paused] }],
+    ['pause without the schedule filter', { values: { status: 'cancelled', cancel_reason: 'paused' }, filters: [scheduled] }],
+    ['pause without the scheduled filter', { values: { status: 'cancelled', cancel_reason: 'paused' }, filters: [sched] }],
+  ];
+  for (const [name, c] of cases) {
+    const r = await query({ table: 'jobs', action: 'update', ...(c as object) });
+    assert.equal(r.status, 400, name);
+    assert.equal(r.json.error?.code, 'UPDATE_NEEDS_ID', name);
+  }
+  assert.deepEqual(await snapshot(db), before);
+});
+
+test('alc-a66: resuming restores the pause-cancelled visits by id; its guards leave a visit cancelled any other way alone', async () => {
+  const { db, s, query } = await setup();
+  await query(await pauseBody(db, s.schedule)); // next and later: cancelled, 'paused'
+  // bob's visit cancelled by hand (JobDetail sends this by id)
+  const manual = await query({ table: 'jobs', action: 'update', values: { status: 'cancelled', cancel_reason: 'manual' }, filters: [{ col: 'id', op: 'eq', value: s.jobs.bobNext }] });
+  assert.equal(manual.status, 200, JSON.stringify(manual.json));
+
+  // The exact body the resume sends: the ids it found, still guarded by status and reason.
+  const r = await query({
+    table: 'jobs',
+    action: 'update',
+    values: { status: 'scheduled', cancel_reason: null },
+    filters: [
+      { col: 'id', op: 'in', value: [s.jobs.next, s.jobs.later, s.jobs.laterDone, s.jobs.bobNext] },
+      { col: 'status', op: 'eq', value: 'cancelled' },
+      { col: 'cancel_reason', op: 'eq', value: 'paused' },
+    ],
+  });
+  assert.deepEqual(r, { status: 200, json: { data: null } });
+  const j = await jobsById(db);
+  assert.deepEqual(j[s.jobs.next], { status: 'scheduled', cancel_reason: null });
+  assert.deepEqual(j[s.jobs.later], { status: 'scheduled', cancel_reason: null });
+  assert.deepEqual(j[s.jobs.laterDone], { status: 'completed', cancel_reason: null });
+  assert.deepEqual(j[s.jobs.bobNext], { status: 'cancelled', cancel_reason: 'manual' });
 });

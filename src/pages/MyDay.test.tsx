@@ -69,6 +69,7 @@ function quoteVisit(status: 'scheduled' | 'in_progress'): JobWithCustomer {
     actual_start_time: null,
     actual_end_time: null,
     status,
+    cancel_reason: null,
     estimated_price: null,
     actual_price: null,
     notes: 'Address: 9 Elm St, Louisville KY\nProspect: Pat Lee | 502-555-0100',

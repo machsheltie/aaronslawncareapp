@@ -143,7 +143,7 @@ describe('JobDetail Cancel job', () => {
     expect(updateMutate).not.toHaveBeenCalled()
   })
 
-  it('confirming sends an update with status cancelled', async () => {
+  it("confirming sends an update with status cancelled, marked cancel_reason 'manual' so resuming a paused schedule never brings it back (alc-a66)", async () => {
     jobError = null
     job = prospectVisit('in_progress')
     updateMutate.mockClear()
@@ -153,7 +153,7 @@ describe('JobDetail Cancel job', () => {
 
     await user.click(screen.getByRole('button', { name: 'Cancel job' }))
     expect(updateMutate).toHaveBeenCalledTimes(1)
-    expect(updateMutate).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1', status: 'cancelled' }), expect.anything())
+    expect(updateMutate).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1', status: 'cancelled', cancel_reason: 'manual' }), expect.anything())
   })
 })
 

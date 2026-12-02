@@ -262,6 +262,15 @@ export const BULK_UPDATES: readonly BulkUpdateRule[] = [
     set: { status: 'cancelled', notes: ANY },
     where: { recurring_schedule_id: ANY, status: 'scheduled' },
   },
+  {
+    // src/hooks/useRecurringSchedules.ts pauseSchedule (alc-a66): cancel one schedule's
+    // still-scheduled visits, marked as cancelled by the pause so resuming can put back exactly
+    // these. Resuming puts them back by id (id in), so no bulk rule restores anything.
+    name: "pause a recurring schedule's scheduled visits",
+    table: 'jobs',
+    set: { status: 'cancelled', cancel_reason: 'paused' },
+    where: { recurring_schedule_id: ANY, status: 'scheduled' },
+  },
 ];
 
 // The most rows one allowed bulk update may change; more and it is refused, changing nothing.

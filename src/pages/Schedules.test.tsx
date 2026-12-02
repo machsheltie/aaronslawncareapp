@@ -78,6 +78,19 @@ describe('Schedules: Pause', () => {
     expect(fake.calls.filter((c) => c.action === 'update')).toEqual([])
   })
 
+  it('says resuming brings the cancelled visits back (alc-a66), not that it only schedules new ones', async () => {
+    vi.spyOn(window, 'prompt').mockReturnValue(null)
+    const user = userEvent.setup()
+    renderWithProviders(<Schedules />)
+
+    await user.click(await screen.findByRole('button', { name: 'Pause' }))
+
+    const text = String(vi.mocked(window.prompt).mock.calls[0][0])
+    expect(text).toMatch(/upcoming scheduled visits will be cancelled/i)
+    expect(text).toMatch(/Resuming brings back the ones still to come/i)
+    expect(text).not.toMatch(/new visits after those/i)
+  })
+
   it('pauses with no reason when the prompt is confirmed empty', async () => {
     vi.spyOn(window, 'prompt').mockReturnValue('')
     const user = userEvent.setup()
@@ -87,7 +100,7 @@ describe('Schedules: Pause', () => {
 
     await waitFor(() => expect(callsTo('recurring_schedules', 'update')).toHaveLength(1))
     expect(callsTo('recurring_schedules', 'update')[0].values).toMatchObject({ is_active: false, pause_reason: null })
-    expect(callsTo('jobs', 'update')[0].values).toEqual({ status: 'cancelled' })
+    expect(callsTo('jobs', 'update')[0].values).toEqual({ status: 'cancelled', cancel_reason: 'paused' })
   })
 
   it('pauses with the typed reason', async () => {

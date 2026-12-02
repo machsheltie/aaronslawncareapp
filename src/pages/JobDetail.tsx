@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
-import { useJob, useUpdateJob, useDeleteJob, useRescheduleJob, STATUS_OPTIONS, getServiceLabels } from '@/hooks/useJobs'
+import { useJob, useUpdateJob, useDeleteJob, useRescheduleJob, STATUS_OPTIONS, getServiceLabels, CANCELLED_BY_HAND } from '@/hooks/useJobs'
 import JobPhotos from '@/components/photos/JobPhotos'
 import PaymentMethodModal from '@/components/payments/PaymentMethodModal'
 import PaymentForm from '@/components/payments/PaymentForm'
@@ -32,6 +32,7 @@ export default function JobDetail() {
     const updates: Record<string, unknown> = { id: job.id, status: newStatus }
     if (newStatus === 'in_progress') updates.actual_start_time = new Date().toISOString()
     if (newStatus === 'completed') updates.actual_end_time = new Date().toISOString()
+    if (newStatus === 'cancelled') Object.assign(updates, CANCELLED_BY_HAND)
     const verb = newStatus === 'in_progress' ? 'start' : newStatus === 'completed' ? 'complete' : 'cancel'
     actionError.clear()
     updateJob.mutate(updates as Parameters<typeof updateJob.mutate>[0], {

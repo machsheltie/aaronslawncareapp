@@ -92,8 +92,9 @@ export function usePauseSchedule() {
 /** Pauses a schedule: cancels its visits still to come, then marks it paused. Throws on failure. */
 export async function pauseSchedule(id: string, reason?: string) {
   // Cancel the visits first. If that fails, the schedule is left running (and the error is
-  // shown) rather than "paused" with its visits still on My Day. Cancelled, not deleted.
-  await cancelFutureVisits(id)
+  // shown) rather than "paused" with its visits still on My Day. Cancelled, not deleted, and
+  // marked 'paused' so resuming can put back exactly these.
+  await cancelFutureVisits(id, 'paused')
   const { error } = await api
     .from('recurring_schedules')
     .update({ paused_at: new Date().toISOString(), pause_reason: reason || null, is_active: false })
@@ -101,7 +102,11 @@ export async function pauseSchedule(id: string, reason?: string) {
   if (error) throw error
 }
 
-/** Resumes a paused schedule and generates its upcoming visits. Throws if it cannot be resumed. */
+/**
+ * Resumes a paused schedule: marks it active, puts back the visits still to come that its pause
+ * cancelled, then generates any visits after those. Throws if it cannot be resumed or the visits
+ * cannot be put back (both are safe to retry).
+ */
 export async function resumeSchedule(id: string) {
   const { error } = await api
     .from('recurring_schedules')
@@ -109,9 +114,10 @@ export async function resumeSchedule(id: string) {
     .eq('id', id)
   if (error) throw error
 
-  // Resuming: generate the visits still to come. Visits the pause cancelled stay cancelled (no
-  // column marks them apart from ones cancelled by hand), so the generator, which never
-  // re-creates a cancelled visit, only fills in dates after the last generated one.
+  // The generator only creates dates after last_generated_date, and a cancelled visit still holds
+  // its (schedule, date) slot, so without this the weeks up to that date would have no visits.
+  await restorePausedVisits(id)
+
   const { data: schedule } = await api
     .from('recurring_schedules')
     .select('*')
@@ -189,15 +195,48 @@ export function useDeleteRecurringSchedule() {
 }
 
 // Cancels one schedule's visits that are still to come (from today, Louisville time). The visits
-// are kept as cancelled, not deleted. Throws if the update fails.
-async function cancelFutureVisits(scheduleId: string) {
+// are kept as cancelled, not deleted. A pause passes reason 'paused'. Throws if the update fails.
+async function cancelFutureVisits(scheduleId: string, reason?: 'paused') {
   const { error } = await api
     .from('jobs')
-    .update({ status: 'cancelled' })
+    .update(reason ? { status: 'cancelled', cancel_reason: reason } : { status: 'cancelled' })
     .eq('recurring_schedule_id', scheduleId)
     .eq('status', 'scheduled')
     .gte('scheduled_date', todayInLouisville())
   if (error) throw error
+}
+
+// Puts back one schedule's visits that a pause cancelled and that are still to come (from today,
+// Louisville time). Left cancelled: a visit cancelled by hand ('manual'), one cancelled with no
+// recorded reason (before alc-a66, a skip, an archived customer), one on a skip date (a date
+// skipped while the schedule was paused), a deleted one, and the days the pause already covered.
+// Each update names its visits by id and only changes one still cancelled by a pause. Throws on
+// failure.
+const RESTORE_BATCH = 100 // the most ids /api/query takes in one update
+async function restorePausedVisits(scheduleId: string) {
+  const { data, error } = await api
+    .from('jobs')
+    .select('id, scheduled_date')
+    .eq('recurring_schedule_id', scheduleId)
+    .eq('status', 'cancelled')
+    .eq('cancel_reason', 'paused')
+    .gte('scheduled_date', todayInLouisville())
+    .is('deleted_at', null)
+  if (error) throw error
+  const found = (data ?? []) as { id: string; scheduled_date: string }[]
+  if (found.length === 0) return
+
+  const skips = await generatorStore.skipDates(scheduleId)
+  const ids = found.filter((j) => !skips.has(j.scheduled_date)).map((j) => j.id)
+  for (let i = 0; i < ids.length; i += RESTORE_BATCH) {
+    const { error: restoreError } = await api
+      .from('jobs')
+      .update({ status: 'scheduled', cancel_reason: null })
+      .in('id', ids.slice(i, i + RESTORE_BATCH))
+      .eq('status', 'cancelled')
+      .eq('cancel_reason', 'paused')
+    if (restoreError) throw restoreError
+  }
 }
 
 // The generator's database access. Each call throws if the request fails (api returns errors

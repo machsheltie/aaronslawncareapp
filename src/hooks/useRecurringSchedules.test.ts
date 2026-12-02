@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-// alc-nrs: pausing a schedule cancels its future visits, resuming brings them back, and deleting
-// a schedule never goes ahead when cancelling its visits failed.
+// alc-nrs: pausing a schedule cancels its future visits, and deleting a schedule never goes ahead
+// when cancelling its visits failed. alc-a66: the pause marks the visits it cancels
+// (cancel_reason 'paused') and resuming puts back only those, leaving skip dates out.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createElement, type ReactNode } from 'react'
 import { renderHook } from '@testing-library/react'
@@ -71,13 +72,13 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers())
 
 describe('usePauseSchedule: pausing', () => {
-  it("cancels that schedule's still-scheduled visits from the Louisville today, with nothing else touched", async () => {
+  it("cancels that schedule's still-scheduled visits from the Louisville today, marked cancel_reason 'paused', with nothing else touched", async () => {
     const { result } = renderHook(() => usePauseSchedule(), { wrapper: wrap() })
     await result.current.mutateAsync({ id: 's-1', pause: true, reason: 'Vacation' })
 
     const cancels = callsTo('jobs', 'update')
     expect(cancels).toHaveLength(1)
-    expect(cancels[0].values).toEqual({ status: 'cancelled' })
+    expect(cancels[0].values).toEqual({ status: 'cancelled', cancel_reason: 'paused' })
     expect(filtersOf(cancels[0])).toEqual(
       expect.arrayContaining([
         { col: 'recurring_schedule_id', op: 'eq', value: 's-1' },
@@ -132,27 +133,70 @@ describe('usePauseSchedule: resuming', () => {
     expect(rows.every((r) => r.recurring_schedule_id === 's-1' && r.scheduled_date >= LOUISVILLE_TODAY)).toBe(true)
   })
 
-  it('leaves a visit that was cancelled by hand (JobDetail "Cancel job") cancelled after resume', async () => {
-    // Cancelled from JobDetail before the pause: no skip date, and not matched by the pause's own
-    // status = scheduled filter. Resume must not put it back.
+  it("restores only visits the pause cancelled that are still to come: cancel_reason 'paused', from the Louisville today, not deleted", async () => {
     reply([{ id: 'j-1', scheduled_date: '2026-12-09' }], [])
     const { result } = renderHook(() => usePauseSchedule(), { wrapper: wrap() })
     await result.current.mutateAsync({ id: 's-1', pause: false })
 
-    expect(callsTo('jobs', 'update')).toHaveLength(0)
-    expect(fake.calls.some((c) => c.table === 'jobs' && c.action === 'select' && c.filters.some(([col, , v]) => col === 'status' && v === 'cancelled'))).toBe(false)
+    const finds = callsTo('jobs', 'select').filter((c) => c.filters.some(([col]) => col === 'cancel_reason'))
+    expect(finds).toHaveLength(1)
+    expect(filtersOf(finds[0])).toEqual(
+      expect.arrayContaining([
+        { col: 'recurring_schedule_id', op: 'eq', value: 's-1' },
+        { col: 'status', op: 'eq', value: 'cancelled' },
+        { col: 'cancel_reason', op: 'eq', value: 'paused' },
+        { col: 'scheduled_date', op: 'gte', value: LOUISVILLE_TODAY },
+        { col: 'deleted_at', op: 'is', value: null },
+      ]),
+    )
+    // Put back by id, and only while it is still a pause-cancelled visit (a visit cancelled by
+    // hand, cancel_reason 'manual', is never matched).
+    const restores = callsTo('jobs', 'update')
+    expect(restores).toHaveLength(1)
+    expect(restores[0].values).toEqual({ status: 'scheduled', cancel_reason: null })
+    expect(filtersOf(restores[0])).toEqual([
+      { col: 'id', op: 'in', value: ['j-1'] },
+      { col: 'status', op: 'eq', value: 'cancelled' },
+      { col: 'cancel_reason', op: 'eq', value: 'paused' },
+    ])
   })
 
-  it('a job cancelled by hand before the pause stays cancelled through pause then resume', async () => {
-    reply([{ id: 'j-1', scheduled_date: '2026-12-09' }], [])
+  it('leaves a pause-cancelled visit on a skip date cancelled', async () => {
+    reply([{ id: 'j-1', scheduled_date: '2026-12-09' }, { id: 'j-2', scheduled_date: '2026-12-16' }], ['2026-12-16'])
     const { result } = renderHook(() => usePauseSchedule(), { wrapper: wrap() })
-    await result.current.mutateAsync({ id: 's-1', pause: true })
     await result.current.mutateAsync({ id: 's-1', pause: false })
 
-    // The only job updates are the pause's cancel of still-scheduled visits: nothing sets a visit back to scheduled.
-    const jobUpdates = callsTo('jobs', 'update')
-    expect(jobUpdates).toHaveLength(1)
-    expect(jobUpdates[0].values).toEqual({ status: 'cancelled' })
+    const restores = callsTo('jobs', 'update')
+    expect(restores).toHaveLength(1)
+    expect(filtersOf(restores[0])[0]).toEqual({ col: 'id', op: 'in', value: ['j-1'] })
+  })
+
+  it('sends no restore when there is nothing to put back', async () => {
+    reply([{ id: 'j-2', scheduled_date: '2026-12-16' }], ['2026-12-16'])
+    const { result } = renderHook(() => usePauseSchedule(), { wrapper: wrap() })
+    await result.current.mutateAsync({ id: 's-1', pause: false })
+    expect(callsTo('jobs', 'update')).toHaveLength(0)
+  })
+
+  it('marks the schedule active, then restores, then generates', async () => {
+    reply([{ id: 'j-1', scheduled_date: '2026-12-09' }], [])
+    const { result } = renderHook(() => usePauseSchedule(), { wrapper: wrap() })
+    await result.current.mutateAsync({ id: 's-1', pause: false })
+
+    const active = fake.calls.findIndex((c) => c.table === 'recurring_schedules' && c.action === 'update')
+    const restore = fake.calls.findIndex((c) => c.table === 'jobs' && c.action === 'update')
+    const insert = fake.calls.findIndex((c) => c.table === 'jobs' && c.action === 'insert')
+    expect(active).toBeGreaterThanOrEqual(0)
+    expect(restore).toBeGreaterThan(active)
+    expect(insert).toBeGreaterThan(restore)
+  })
+
+  it('rejects, with that error, when the visits cannot be restored', async () => {
+    reply([{ id: 'j-1', scheduled_date: '2026-12-09' }], [])
+    const base = fake.respond
+    fake.respond = (c) => (c.table === 'jobs' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
+    const { result } = renderHook(() => usePauseSchedule(), { wrapper: wrap() })
+    await expect(result.current.mutateAsync({ id: 's-1', pause: false })).rejects.toThrow('Server unreachable')
   })
 
   it('rejects when the schedule cannot be resumed', async () => {
@@ -174,6 +218,8 @@ describe('useDeleteRecurringSchedule', () => {
     expect(filtersOf(fake.calls[cancel])).toEqual(
       expect.arrayContaining([{ col: 'scheduled_date', op: 'gte', value: LOUISVILLE_TODAY }]),
     )
+    // Not a pause: these visits are never put back, so they carry no 'paused' reason.
+    expect(fake.calls[cancel].values).toEqual({ status: 'cancelled' })
   })
 
   it('when the cancel-future-visits update resolves to { error }, no delete is sent and the mutation rejects', async () => {

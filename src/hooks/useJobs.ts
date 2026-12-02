@@ -225,6 +225,12 @@ export function getServiceLabels(serviceType: string): string {
   return types.map(t => SERVICE_TYPES.find(s => s.value === t)?.label ?? t).join(', ')
 }
 
+/**
+ * What "Cancel job" (JobDetail) sets: cancelled by hand. The reason keeps it cancelled when a
+ * paused schedule is resumed, which puts back only the visits the pause cancelled (alc-a66).
+ */
+export const CANCELLED_BY_HAND = { status: 'cancelled', cancel_reason: 'manual' } as const
+
 export const STATUS_OPTIONS = [
   { value: 'scheduled', label: 'Scheduled', color: 'bg-blue-100 text-blue-700' },
   { value: 'in_progress', label: 'In Progress', color: 'bg-yellow-100 text-yellow-700' },
