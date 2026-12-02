@@ -5,6 +5,7 @@ import type { JobWithCustomer } from '@/hooks/useJobs'
 
 const openInMapsApp = vi.fn()
 const updateJob = vi.fn()
+const skipMutate = vi.fn()
 let jobs: JobWithCustomer[] | undefined = []
 let jobsError = false
 let jobsPaused = false
@@ -29,7 +30,7 @@ vi.mock('@/hooks/useReminders', () => ({
 }))
 vi.mock('@/hooks/useRecurringSchedules', () => ({
   useGenerateUpcomingJobs: () => ({ mutate: vi.fn() }),
-  useSkipWeek: () => ({ mutate: vi.fn() }),
+  useSkipWeek: () => ({ mutate: skipMutate, isPending: false }),
 }))
 vi.mock('@/components/payments/PaymentMethodModal', () => ({
   // Stand-in for the real modal (its Stripe/invoice hooks are not under test here).
@@ -188,5 +189,76 @@ describe('MyDay holds the service-worker update banner while a completion is in 
 
     unmount()
     expect(isBusy()).toBe(false)
+  })
+})
+
+describe('MyDay Skip and Move on a scheduled job', () => {
+  const oneTime = (): JobWithCustomer => ({ ...quoteVisit('scheduled'), job_type: 'regular', notes: null, recurring_schedule_id: null })
+  const recurring = (): JobWithCustomer => ({ ...oneTime(), recurring_schedule_id: 'sched-7' })
+
+  beforeEach(() => {
+    jobsError = false
+    jobsPaused = false
+  })
+
+  it('a one-time job offers Move and no Skip', () => {
+    jobs = [oneTime()]
+    renderWithProviders(<MyDay />)
+    expect(screen.getByRole('button', { name: 'Move' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Skip' })).not.toBeInTheDocument()
+  })
+
+  it('a recurring job offers both Move and Skip', () => {
+    jobs = [recurring()]
+    renderWithProviders(<MyDay />)
+    expect(screen.getByRole('button', { name: 'Move' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Skip' })).toBeInTheDocument()
+  })
+
+  it('Skip asks without promising a move, then runs useSkipWeek once for that schedule and date', async () => {
+    jobs = [recurring()]
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: 'Skip' }))
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(String(confirmSpy.mock.calls[0][0])).not.toMatch(/moved to their next scheduled date/i)
+    expect(skipMutate).toHaveBeenCalledTimes(1)
+    expect(skipMutate.mock.calls[0][0]).toMatchObject({ scheduleId: 'sched-7', skipDate: '2026-12-10' })
+    // useSkipWeek cancels the job itself; My Day must not cancel it a second way.
+    expect(updateJob).not.toHaveBeenCalled()
+  })
+
+  it('declining the confirm skips nothing', async () => {
+    jobs = [recurring()]
+    vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: 'Skip' }))
+    expect(skipMutate).not.toHaveBeenCalled()
+  })
+
+  it('shows an alert when the skip fails', async () => {
+    jobs = [recurring()]
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {})
+    skipMutate.mockImplementation((_vars, opts) => opts?.onError?.(new Error('Failed to fetch')))
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: 'Skip' }))
+    expect(alertSpy).toHaveBeenCalledTimes(1)
+    expect(String(alertSpy.mock.calls[0][0])).toMatch(/couldn't skip/i)
+  })
+
+  it('refreshes today after a successful skip', async () => {
+    jobs = [recurring()]
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    skipMutate.mockImplementation((_vars, opts) => opts?.onSuccess?.())
+    refetchJobs.mockClear()
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: 'Skip' }))
+    expect(refetchJobs).toHaveBeenCalled()
   })
 })

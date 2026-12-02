@@ -93,20 +93,35 @@ export function useSkipWeek() {
 
   return useMutation({
     mutationFn: async ({ scheduleId, skipDate, reason }: { scheduleId: string; skipDate: string; reason?: string }) => {
-      // Add skip record
+      // Add skip record. A 23505 unique violation means this date was already skipped
+      // (a retry), which is the state we want, so carry on and make sure the job is cancelled.
       const { error: skipError } = await api
         .from('schedule_skips')
         .insert({ recurring_schedule_id: scheduleId, skip_date: skipDate, reason: reason || null })
-      if (skipError) throw skipError
+      if (skipError && (skipError as { code?: unknown }).code !== '23505') throw skipError
 
-      // Cancel the job for that date if it exists
-      const { error: jobError } = await api
+      // Cancel the job for that date if it exists. Keep its notes (gate codes, dog warnings)
+      // and add the skip line after them.
+      const skipLine = `Skipped: ${reason || 'No reason given'}`
+      const { data: found, error: findError } = await api
         .from('jobs')
-        .update({ status: 'cancelled', notes: `Skipped: ${reason || 'No reason given'}` })
+        .select('id, notes')
         .eq('recurring_schedule_id', scheduleId)
         .eq('scheduled_date', skipDate)
         .eq('status', 'scheduled')
-      if (jobError) throw jobError
+      if (findError) throw findError
+
+      for (const job of (found ?? []) as { id: string; notes: string | null }[]) {
+        const { error: jobError } = await api
+          .from('jobs')
+          .update({ status: 'cancelled', notes: job.notes ? `${job.notes}
+${skipLine}` : skipLine })
+          .eq('id', job.id)
+          .eq('recurring_schedule_id', scheduleId)
+          .eq('scheduled_date', skipDate)
+          .eq('status', 'scheduled')
+        if (jobError) throw jobError
+      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['recurring_schedules'] })

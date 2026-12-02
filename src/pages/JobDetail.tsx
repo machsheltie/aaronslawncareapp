@@ -32,6 +32,11 @@ export default function JobDetail() {
     updateJob.mutate(updates as Parameters<typeof updateJob.mutate>[0])
   }
 
+  const handleCancelJob = () => {
+    if (!confirm("Cancel this job? It will not be rescheduled. To put it on another day, use Reschedule instead.")) return
+    handleStatusChange('cancelled')
+  }
+
   const handleDelete = () => {
     if (job && confirm('Delete this job?')) {
       deleteJob.mutate(job.id, { onSuccess: () => navigate('/jobs') })
@@ -164,10 +169,10 @@ export default function JobDetail() {
             </button>
           )}
           <button
-            onClick={() => handleStatusChange('cancelled')}
+            onClick={handleCancelJob}
             className="px-4 py-2 border border-gray-300 text-gray-600 rounded-md text-sm hover:bg-gray-50 transition-colors"
           >
-            Cancel
+            Cancel job
           </button>
         </div>
       )}

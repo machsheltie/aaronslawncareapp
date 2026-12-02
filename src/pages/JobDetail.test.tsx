@@ -120,3 +120,34 @@ describe('JobDetail when the job does not load', () => {
     expect(screen.getByText('Job not found.')).toBeInTheDocument()
   })
 })
+
+describe('JobDetail Cancel job', () => {
+  it('is named "Cancel job" and asks first, saying the job will not be rescheduled; declining sends nothing', async () => {
+    jobError = null
+    job = prospectVisit('scheduled')
+    updateMutate.mockClear()
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const user = userEvent.setup()
+    renderDetail()
+
+    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Cancel job' }))
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(String(confirmSpy.mock.calls[0][0])).toMatch(/not be rescheduled/i)
+    expect(updateMutate).not.toHaveBeenCalled()
+  })
+
+  it('confirming sends an update with status cancelled', async () => {
+    jobError = null
+    job = prospectVisit('in_progress')
+    updateMutate.mockClear()
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const user = userEvent.setup()
+    renderDetail()
+
+    await user.click(screen.getByRole('button', { name: 'Cancel job' }))
+    expect(updateMutate).toHaveBeenCalledTimes(1)
+    expect(updateMutate).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1', status: 'cancelled' }))
+  })
+})

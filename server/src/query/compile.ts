@@ -255,8 +255,8 @@ export type BulkUpdateRule = {
 
 export const BULK_UPDATES: readonly BulkUpdateRule[] = [
   {
-    // src/hooks/useRecurringSchedules.ts useSkipWeek (one date) and useDeleteRecurringSchedule
-    // (every future date): cancel one schedule's still-scheduled visits.
+    // src/hooks/useRecurringSchedules.ts useDeleteRecurringSchedule (every future date): cancel one
+    // schedule's still-scheduled visits. (useSkipWeek now updates its one job by id.)
     name: "cancel a recurring schedule's scheduled visits",
     table: 'jobs',
     set: { status: 'cancelled', notes: ANY },

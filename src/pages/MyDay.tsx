@@ -173,24 +173,22 @@ export default function MyDay() {
     setWorkflow({ step: 'payment_method', jobId: workflow.jobId, photoFile })
   }
 
+  // Skip is for a visit of a recurring schedule: this date is dropped and the schedule carries on
+  // at its next date. A one-time job has no next date, so it is moved (Move), not skipped.
   const handleSkip = (job: JobWithCustomer) => {
-    if (!confirm(`Skip ${getJobDisplayName(job) ?? 'this customer'} today? They'll be moved to their next scheduled date.`)) return
+    const scheduleId = job.recurring_schedule_id
+    if (!scheduleId) return
+    const who = getJobDisplayName(job) ?? 'this customer'
+    if (!confirm(`Skip ${who} today? Today's visit is cancelled and their regular schedule carries on.`)) return
 
-    // Cancel today's job
-    updateJob.mutate(
-      { id: job.id, status: 'cancelled' },
+    skipWeek.mutate(
+      { scheduleId, skipDate: job.scheduled_date, reason: 'Skipped from field app' },
       {
-        onSuccess: () => {
-          // If it's a recurring job, skip this week
-          if (job.recurring_schedule_id) {
-            skipWeek.mutate({
-              scheduleId: job.recurring_schedule_id,
-              skipDate: job.scheduled_date,
-              reason: 'Skipped from field app',
-            })
-          }
+        onSuccess: () => { refetch() },
+        onError: () => {
+          alert(`Couldn't skip ${who}. Check your signal and try again.`)
           refetch()
-        }
+        },
       }
     )
   }
@@ -763,15 +761,17 @@ export default function MyDay() {
                       >
                         Move
                       </button>
-                      <button
-                        onClick={() => handleSkip(job)}
-                        className="px-4 py-2.5 border rounded-md text-sm font-medium transition-colors"
-                        style={{ backgroundColor: '#fff25c', color: '#132b13', borderColor: '#e6d94f' }}
-                        onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#fff8a9')}
-                        onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = '#fff25c')}
-                      >
-                        Skip
-                      </button>
+                      {job.recurring_schedule_id && (
+                        <button
+                          onClick={() => handleSkip(job)}
+                          className="px-4 py-2.5 border rounded-md text-sm font-medium transition-colors"
+                          style={{ backgroundColor: '#fff25c', color: '#132b13', borderColor: '#e6d94f' }}
+                          onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#fff8a9')}
+                          onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = '#fff25c')}
+                        >
+                          Skip
+                        </button>
+                      )}
                     </>
                   )}
                   {isActive && job.job_type === 'quote_visit' && (
