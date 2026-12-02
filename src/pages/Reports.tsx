@@ -1,40 +1,52 @@
 import { useState } from 'react'
-import { useReportStats } from '@/hooks/useReports'
+import { useReportStats, type ReportStats } from '@/hooks/useReports'
 import { SERVICE_TYPES } from '@/hooks/useJobs'
 import { firstOfMonthsAgo, formatMonth, todayInLouisville } from '@/lib/dates'
 
-function exportCsv(stats: { totalRevenue: number; outstandingAmount: number; jobsCompleted: number; jobsScheduled: number; activeCustomers: number; revenueByMonth: { month: string; total: number }[]; jobsByService: { service: string; count: number }[] }, from: string, to: string) {
+// A CSV field is wrapped in quotes when it holds a comma, quote or line break; quotes are doubled.
+export function csvField(value: string | number): string {
+  const text = String(value)
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+const csvRow = (...fields: (string | number)[]) => fields.map(csvField).join(',')
+
+export function buildReportCsv(stats: ReportStats, from: string, to: string): string {
   const lines: string[] = []
-  lines.push(`Aaron's Lawn Care - Report (${from} to ${to})`)
+  lines.push(csvRow(`Aaron's Lawn Care - Report (${from} to ${to})`))
   lines.push('')
   lines.push('Summary')
-  lines.push(`Revenue,$${stats.totalRevenue.toFixed(2)}`)
-  lines.push(`Outstanding,$${stats.outstandingAmount.toFixed(2)}`)
-  lines.push(`Jobs Completed,${stats.jobsCompleted}`)
-  lines.push(`Jobs Scheduled,${stats.jobsScheduled}`)
-  lines.push(`Active Customers,${stats.activeCustomers}`)
+  lines.push(csvRow('Revenue (before tax)', `$${stats.totalRevenue.toFixed(2)}`))
+  lines.push(csvRow('Sales tax collected', `$${stats.salesTax.toFixed(2)}`))
+  lines.push(csvRow('Outstanding (all time)', `$${stats.outstandingAmount.toFixed(2)}`))
+  lines.push(csvRow('Jobs Completed', stats.jobsCompleted))
+  lines.push(csvRow('Jobs Scheduled', stats.jobsScheduled))
+  lines.push(csvRow('Active Customers', stats.activeCustomers))
   lines.push('')
-  lines.push('Revenue by Month')
-  lines.push('Month,Revenue')
+  lines.push('Revenue by Month (month paid)')
+  lines.push('Month,Revenue (before tax)')
   stats.revenueByMonth.forEach(r => {
-    const label = formatMonth(r.month, { year: 'numeric', month: 'short' })
-    lines.push(`${label},$${r.total.toFixed(2)}`)
+    lines.push(csvRow(formatMonth(r.month, { year: 'numeric', month: 'short' }), `$${r.total.toFixed(2)}`))
   })
   lines.push('')
   lines.push('Jobs by Service')
   lines.push('Service,Count')
   stats.jobsByService.forEach(s => {
     const label = SERVICE_TYPES.find(t => t.value === s.service)?.label ?? s.service
-    lines.push(`${label},${s.count}`)
+    lines.push(csvRow(label, s.count))
   })
+  return lines.join('\n')
+}
 
-  const blob = new Blob([lines.join('\n')], { type: 'text/csv' })
+function exportCsv(stats: ReportStats, from: string, to: string) {
+  const blob = new Blob([buildReportCsv(stats, from, to)], { type: 'text/csv' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
   a.download = `aarons-lawn-care-report-${from}-to-${to}.csv`
   a.click()
-  URL.revokeObjectURL(url)
+  // Safari can cancel the download if the URL is revoked right after click().
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 export default function Reports() {
@@ -107,9 +119,10 @@ export default function Reports() {
       {stats && !isError && (
         <div className="space-y-6">
           {/* KPI Cards */}
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
-            <KpiCard label="Revenue" value={`$${stats.totalRevenue.toFixed(2)}`} color="text-green-700" bg="bg-green-50" />
-            <KpiCard label="Outstanding" value={`$${stats.outstandingAmount.toFixed(2)}`} color="text-red-700" bg="bg-red-50" />
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+            <KpiCard label="Revenue (before tax)" value={`$${stats.totalRevenue.toFixed(2)}`} color="text-green-700" bg="bg-green-50" />
+            <KpiCard label="Sales tax collected" value={`$${stats.salesTax.toFixed(2)}`} color="text-teal-700" bg="bg-teal-50" />
+            <KpiCard label="Outstanding (all time)" value={`$${stats.outstandingAmount.toFixed(2)}`} color="text-red-700" bg="bg-red-50" />
             <KpiCard label="Jobs Done" value={String(stats.jobsCompleted)} color="text-blue-700" bg="bg-blue-50" />
             <KpiCard label="Scheduled" value={String(stats.jobsScheduled)} color="text-yellow-700" bg="bg-yellow-50" />
             <KpiCard label="Customers" value={String(stats.activeCustomers)} color="text-purple-700" bg="bg-purple-50" />
@@ -118,7 +131,7 @@ export default function Reports() {
           {/* Revenue by Month */}
           {stats.revenueByMonth.length > 0 && (
             <div className="bg-white rounded-lg shadow-sm border border-gray-100 p-4">
-              <h3 className="text-sm font-semibold text-gray-700 mb-3">Revenue by Month</h3>
+              <h3 className="text-sm font-semibold text-gray-700 mb-3">Revenue by Month (month paid)</h3>
               <div className="space-y-2">
                 {stats.revenueByMonth.map(({ month, total }) => {
                   const maxRevenue = Math.max(...stats.revenueByMonth.map(r => r.total))
