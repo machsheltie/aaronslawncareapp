@@ -832,11 +832,16 @@ export function registerStripeRoutes(
     return rows.length;
   };
 
-  async function onPaymentIntent(type: string, pi: PaymentIntentObject, set: Record<string, unknown>): Promise<void> {
+  async function onPaymentIntent(
+    stripe: StripeLike,
+    type: string,
+    pi: PaymentIntentObject,
+    set: Record<string, unknown>,
+  ): Promise<void> {
     const invoiceId = pi.metadata?.invoiceId;
     if (!isUuid(invoiceId)) return;
     const paymentIntentId = typeof pi.id === 'string' ? pi.id : null;
-    if (type === 'payment_intent.succeeded') return onPaymentSucceeded(invoiceId, paymentIntentId, pi, set);
+    if (type === 'payment_intent.succeeded') return onPaymentSucceeded(stripe, invoiceId, paymentIntentId, pi, set);
     const updated = await markInvoice(invoiceId, set, { paymentIntentId, notPaid: true });
     if (updated === 0) {
       console.warn(`stripe webhook ${type} updated no invoice (invoice ${invoiceId}, payment intent ${paymentIntentId})`);
@@ -864,7 +869,9 @@ export function registerStripeRoutes(
     method: string; // credit_card or ach
     paymentIntentId: string | null;
   };
-  type Conflict = { kind: 'paid_twice' | 'underpaid'; note: string };
+  // link_open (alc-0xd): the payment settled the invoice but its texted Stripe invoice could not be
+  // voided. Ranked for the one kind the row shows: paid_twice > link_open > underpaid.
+  type Conflict = { kind: 'paid_twice' | 'underpaid' | 'link_open'; note: string };
 
   const METHOD_LABELS: Record<string, string> = { cash: 'cash', check: 'check', credit_card: 'card', ach: 'bank transfer' };
   const dollars = (cents: number) => `$${(cents / 100).toFixed(2)}`;
@@ -903,33 +910,91 @@ export function registerStripeRoutes(
     return null;
   }
 
-  // Adds one dated note line per Stripe payment (a re-delivered event adds nothing). paid_twice
-  // outranks underpaid.
-  async function recordConflict(invoiceId: string, conflict: Conflict, ref: string): Promise<void> {
+  // Adds one dated note line per conflict; a line whose note already holds `key` is not added again
+  // (a re-delivered event adds nothing). The row keeps the higher-ranked kind (see Conflict).
+  async function recordConflict(invoiceId: string, conflict: Conflict, key: string): Promise<void> {
     const line = `${todayInLouisville(now())}: ${conflict.note}`;
     await db.query(
       `update invoices set
-         payment_conflict = case when payment_conflict = 'paid_twice' then payment_conflict else $2 end,
+         payment_conflict = case
+           when array_position(array['underpaid', 'link_open', 'paid_twice'], payment_conflict)
+                >= array_position(array['underpaid', 'link_open', 'paid_twice'], $2::text)
+             then payment_conflict else $2 end,
          payment_conflict_note = case when coalesce(payment_conflict_note, '') = '' then $3
                                       else payment_conflict_note || E'\\n' || $3 end
        where id = $1 and strpos(coalesce(payment_conflict_note, ''), $4) = 0`,
-      [invoiceId, conflict.kind, line, ` ${ref} paid `],
+      [invoiceId, conflict.kind, line, key],
     );
+  }
+  const paidKey = (ref: string) => ` ${ref} paid `;
+
+  // ---------- alc-0xd: a payment the webhook records voids the texted Stripe invoice ----------
+  // A card or bank payment taken in the app (payment_intent.succeeded, checkout.session.completed)
+  // that settles the invoice leaves the Stripe invoice texted to the customer payable, so it is
+  // voided here, with the helper record-payment uses. Unlike record-payment, the webhook cannot
+  // refuse: Stripe already took the money and the row is already paid. So a failed void never
+  // changes the row; it is logged by ids and Stripe's error code (never Stripe's message or the
+  // event), and flagged link_open on the invoice for Aaron to void it in Stripe.
+  // It runs when the payment settles the row and again when that same payment is re-delivered,
+  // so an event retried after a crash (or a failed flag write) between the two still voids it; a
+  // Stripe invoice already void is left alone. invoice.paid never calls it: that event is the
+  // texted invoice being paid.
+  async function withdrawTextedInvoice(stripe: StripeLike, type: string, invoiceId: string, ref: string): Promise<void> {
+    const row = await loadInvoice(invoiceId);
+    const stripeInvoiceId = row?.stripe_invoice_id;
+    if (!stripeInvoiceId) return;
+    let outcome: StripeInvoiceVoidOutcome;
+    try {
+      outcome = await voidPayableStripeInvoice(stripe, stripeInvoiceId);
+    } catch (err) {
+      const code = isObject(err) && typeof err.code === 'string' && /^[a-z_]{1,64}$/.test(err.code) ? err.code : 'unknown';
+      console.error(
+        `stripe webhook ${type}: could not void texted Stripe invoice ${stripeInvoiceId} (invoice ${invoiceId}, ${ref}, code ${code}); flagged link_open`,
+      );
+      await recordConflict(
+        invoiceId,
+        {
+          kind: 'link_open',
+          note: `Payment ${ref} settled this invoice, but its texted Stripe invoice ${stripeInvoiceId} could not be voided. Void it in Stripe so the customer cannot pay twice.`,
+        },
+        ` ${stripeInvoiceId} could not be voided`,
+      );
+      return;
+    }
+    if (outcome === 'missing') {
+      console.warn(`stripe webhook ${type}: texted Stripe invoice ${stripeInvoiceId} unknown to Stripe (invoice ${invoiceId}); nothing to void`);
+    } else if (outcome === 'paid') {
+      // The customer paid the texted link as well; its invoice.paid event flags the invoice paid twice.
+      console.warn(`stripe webhook ${type}: texted Stripe invoice ${stripeInvoiceId} is paid too (invoice ${invoiceId}, ${ref})`);
+    }
   }
 
   // invoice.paid and checkout.session.completed: pay a payable invoice the payment covers, else
-  // record why not (a re-delivery of the payment already recorded is silent).
-  async function applyStripePayment(type: string, invoiceId: string, p: StripePayment, set: Record<string, unknown>): Promise<void> {
+  // record why not (a re-delivery of the payment already recorded is silent). With `withdraw`
+  // (any payment other than the texted Stripe invoice itself), the texted invoice is then voided.
+  async function applyStripePayment(
+    type: string,
+    invoiceId: string,
+    p: StripePayment,
+    set: Record<string, unknown>,
+    withdraw?: StripeLike,
+  ): Promise<void> {
     const updated = await markInvoice(invoiceId, set, { payable: true, minTotalCents: p.cents });
-    if (updated > 0) return;
+    if (updated > 0) {
+      if (withdraw) await withdrawTextedInvoice(withdraw, type, invoiceId, p.ref);
+      return;
+    }
     const row = await readPaymentRow(invoiceId);
     const conflict = row ? conflictFor(row, p) : null;
-    if (conflict === 'same') return;
+    if (conflict === 'same') {
+      if (withdraw) await withdrawTextedInvoice(withdraw, type, invoiceId, p.ref);
+      return;
+    }
     if (!conflict) {
       console.warn(`stripe webhook ${type} updated no invoice (invoice ${invoiceId}, ${p.ref})`);
       return;
     }
-    await recordConflict(invoiceId, conflict, p.ref);
+    await recordConflict(invoiceId, conflict, paidKey(p.ref));
     console.warn(
       conflict.kind === 'paid_twice'
         ? `possible duplicate payment, review for refund (${type}, invoice ${invoiceId}, ${p.ref})`
@@ -941,7 +1006,9 @@ export function registerStripeRoutes(
   // intent was stored since (the money was collected), as long as it covers the invoice total.
   // When nothing is updated, the row says why: already settled (silent for the same intent
   // re-delivered; otherwise flagged paid twice with a review line), or paid less than the total.
+  // Settled by this intent (now, or re-delivered), the texted Stripe invoice is voided (alc-0xd).
   async function onPaymentSucceeded(
+    stripe: StripeLike,
     invoiceId: string,
     paymentIntentId: string | null,
     pi: PaymentIntentObject,
@@ -953,16 +1020,16 @@ export function registerStripeRoutes(
       paymentIntentId ? { ...set, stripe_payment_intent_id: paymentIntentId } : set,
       { payable: true, minTotalCents: receivedCents },
     );
-    if (updated > 0) return;
-
-    const row = await readPaymentRow(invoiceId);
     const type = 'payment_intent.succeeded';
     const ref = paymentIntentId ?? 'unknown payment intent';
+    if (updated > 0) return withdrawTextedInvoice(stripe, type, invoiceId, ref);
+
+    const row = await readPaymentRow(invoiceId);
     const conflict = row
       ? conflictFor(row, { ref, source: `Payment ${ref}`, cents: receivedCents, method: String(set.payment_method), paymentIntentId })
       : null;
-    if (conflict === 'same') return;
-    if (conflict) await recordConflict(invoiceId, conflict, ref);
+    if (conflict === 'same') return withdrawTextedInvoice(stripe, type, invoiceId, ref);
+    if (conflict) await recordConflict(invoiceId, conflict, paidKey(ref));
     if (row && conflict?.kind === 'paid_twice') {
       console.warn(
         `possible duplicate payment, review for refund (invoice ${invoiceId}, stored payment intent ${row.stripe_payment_intent_id}, event payment intent ${paymentIntentId})`,
@@ -1030,7 +1097,7 @@ export function registerStripeRoutes(
     );
   }
 
-  async function onCheckoutCompleted(session: CheckoutSessionObject): Promise<void> {
+  async function onCheckoutCompleted(stripe: StripeLike, session: CheckoutSessionObject): Promise<void> {
     const invoiceId = session.metadata?.invoiceId;
     if (!isUuid(invoiceId) || session.payment_status !== 'paid') return;
     const cents = Number(session.amount_total ?? 0);
@@ -1047,6 +1114,7 @@ export function registerStripeRoutes(
         payment_method: 'credit_card',
         ...(paymentIntentId ? { stripe_payment_intent_id: paymentIntentId } : {}),
       },
+      stripe,
     );
   }
 
@@ -1056,7 +1124,7 @@ export function registerStripeRoutes(
     switch (event.type) {
       case 'payment_intent.succeeded': {
         const pi = object as PaymentIntentObject;
-        await onPaymentIntent(event.type, pi, {
+        await onPaymentIntent(stripe, event.type, pi, {
           payment_status: 'paid',
           stripe_payment_status: 'succeeded',
           paid_at: new Date().toISOString(),
@@ -1066,19 +1134,19 @@ export function registerStripeRoutes(
         break;
       }
       case 'payment_intent.processing':
-        await onPaymentIntent(event.type, object as PaymentIntentObject, {
+        await onPaymentIntent(stripe, event.type, object as PaymentIntentObject, {
           payment_status: 'processing',
           stripe_payment_status: 'processing',
         });
         break;
       case 'payment_intent.payment_failed':
-        await onPaymentIntent(event.type, object as PaymentIntentObject, {
+        await onPaymentIntent(stripe, event.type, object as PaymentIntentObject, {
           payment_status: 'failed',
           stripe_payment_status: 'failed',
         });
         break;
       case 'checkout.session.completed':
-        await onCheckoutCompleted(object as CheckoutSessionObject);
+        await onCheckoutCompleted(stripe, object as CheckoutSessionObject);
         break;
       case 'invoice.paid':
         await onInvoicePaid(stripe, object as InvoiceObject);

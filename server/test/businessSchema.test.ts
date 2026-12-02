@@ -112,7 +112,8 @@ test('alc-a3h: invoices carry a queryable payment conflict flag and note; only k
   const plain = (await insert(null)).rows[0];
   assert.equal(plain.payment_conflict, null);
   assert.equal(plain.payment_conflict_note, null);
-  for (const kind of ['paid_twice', 'underpaid']) assert.equal((await insert(kind)).rows[0].payment_conflict, kind);
+  // alc-0xd (migration 009): link_open, a texted Stripe invoice the webhook could not void.
+  for (const kind of ['paid_twice', 'underpaid', 'link_open']) assert.equal((await insert(kind)).rows[0].payment_conflict, kind);
   assert.equal(await sqlState(insert('refund_me')), '23514');
   await db.close();
 });

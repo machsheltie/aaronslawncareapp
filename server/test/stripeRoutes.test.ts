@@ -2007,6 +2007,191 @@ test('webhook payment_intent.succeeded: a refunded or cash-paid invoice is kept 
   assert.equal(warned.mock.callCount(), 2);
 });
 
+// ---------- alc-0xd: a payment the webhook records voids the texted Stripe invoice ----------
+
+// Card details as a real payment_intent.succeeded event carries them; none may reach a log line.
+const CARD_DATA = {
+  latest_charge: 'ch_secret_charge',
+  payment_method: 'pm_card_secret',
+  charges: { data: [{ payment_method_details: { card: { brand: 'visa', last4: '4242', exp_month: 12, exp_year: 2031, fingerprint: 'FPRINT-SECRET' } } }] },
+};
+const loggedText = (...spies: Array<{ mock: { calls: Array<{ arguments: unknown[] }> } }>) =>
+  spies
+    .flatMap((s) => s.mock.calls.flatMap((c) => c.arguments))
+    .map((a) => (a instanceof Error ? `${a.message} ${a.stack}` : typeof a === 'string' ? a : JSON.stringify(a)))
+    .join('\n');
+
+test('alc-0xd acceptance 1: payment_intent.succeeded for an invoice with an open texted Stripe invoice pays the row and voids that Stripe invoice', async () => {
+  const { db, fake, signedWebhook } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { stripe_invoice_id: 'in_texted', stripe_invoice_url: HOSTED });
+  // The webhook cannot refuse a payment Stripe already took, so the row is paid first, then voided.
+  let atVoid: Record<string, any> | undefined;
+  fake.state.onVoid = async () => {
+    atVoid = await invoiceRow(db, invoice);
+  };
+
+  assert.deepEqual(await signedWebhook(piEvent('payment_intent.succeeded', invoice, CARD_DATA)), { status: 200, json: { received: true } });
+
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_status, 'paid');
+  assert.equal(row.payment_method, 'credit_card');
+  assert.equal(row.stripe_payment_intent_id, 'pi_test_1');
+  assert.equal(row.payment_conflict, null);
+  assert.equal(atVoid?.payment_status, 'paid');
+  assert.deepEqual(fake.find('invoices.voidInvoice').map((c) => c.args[0]), ['in_texted']);
+  assert.equal(fake.state.stripeInvoiceStatus, 'void');
+});
+
+test('alc-0xd: checkout.session.completed voids the texted Stripe invoice too; an invoice never texted calls no Stripe invoice method', async () => {
+  const { db, fake, signedWebhook } = await setup();
+  const customer = await insertCustomer(db);
+  const texted = await insertInvoice(db, customer, { total: 80, stripe_invoice_id: 'in_texted' });
+  const plain = await insertInvoice(db, customer);
+
+  await signedWebhook(checkoutEvent(texted, { payment_intent: 'pi_cs' }));
+  assert.equal((await invoiceRow(db, texted)).payment_status, 'paid');
+  assert.deepEqual(fake.find('invoices.voidInvoice').map((c) => c.args[0]), ['in_texted']);
+  assert.equal(fake.state.stripeInvoiceStatus, 'void');
+
+  const before = fake.calls.length;
+  await signedWebhook(piEvent('payment_intent.succeeded', plain));
+  assert.equal((await invoiceRow(db, plain)).payment_status, 'paid');
+  assert.equal(fake.calls.length, before);
+});
+
+test('alc-0xd acceptance 2: the same payment_intent.succeeded delivered twice voids once and changes nothing the second time', async () => {
+  const { db, fake, signedWebhook } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { stripe_invoice_id: 'in_texted' });
+  const event = piEvent('payment_intent.succeeded', invoice, CARD_DATA);
+  const warned = mock.method(console, 'warn', () => {});
+  const errors = mock.method(console, 'error', () => {});
+
+  assert.deepEqual(await signedWebhook(event), { status: 200, json: { received: true } });
+  const first = await invoiceRow(db, invoice);
+  assert.deepEqual(await signedWebhook(event), { status: 200, json: { received: true } });
+  const second = await invoiceRow(db, invoice);
+  warned.mock.restore();
+  errors.mock.restore();
+
+  assert.equal(first.payment_status, 'paid');
+  assert.equal(fake.find('invoices.voidInvoice').length, 1);
+  assert.equal(fake.find('invoices.del').length, 0);
+  assert.equal(fake.state.stripeInvoiceStatus, 'void');
+  assert.deepEqual(second, first);
+  assert.equal(second.payment_conflict, null);
+  assert.equal(warned.mock.callCount(), 0);
+  assert.equal(errors.mock.callCount(), 0);
+});
+
+test('alc-0xd acceptance 3: a failed void leaves the row paid, logs no card data, and flags the invoice link_open', async () => {
+  const fixed = new Date('2026-12-02T15:00:00Z');
+  const { db, fake, signedWebhook } = await setup({ now: fixed });
+  const invoice = await insertInvoice(db, await insertCustomer(db), { stripe_invoice_id: 'in_texted' });
+  fake.state.voidError = Object.assign(new Error('Stripe said: card 4242424242424242 FPRINT-SECRET'), {
+    code: 'invoice_unexpected_state',
+  });
+  const event = piEvent('payment_intent.succeeded', invoice, CARD_DATA);
+  const warned = mock.method(console, 'warn', () => {});
+  const errors = mock.method(console, 'error', () => {});
+  const infos = mock.method(console, 'log', () => {});
+
+  const res = await signedWebhook(event);
+  const once = await invoiceRow(db, invoice);
+  // Re-delivered while Stripe still refuses: the row and the flag do not change.
+  await signedWebhook(event);
+  warned.mock.restore();
+  errors.mock.restore();
+  infos.mock.restore();
+
+  assert.deepEqual(res, { status: 200, json: { received: true } });
+  assert.equal(once.payment_status, 'paid');
+  assert.equal(once.payment_method, 'credit_card');
+  assert.equal(once.amount_paid, 45.5);
+  assert.equal(once.payment_conflict, 'link_open');
+  assert.equal(
+    once.payment_conflict_note,
+    '2026-12-02: Payment pi_test_1 settled this invoice, but its texted Stripe invoice in_texted could not be voided. Void it in Stripe so the customer cannot pay twice.',
+  );
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_status, 'paid');
+  assert.equal(row.payment_conflict, 'link_open');
+  assert.equal(row.payment_conflict_note, once.payment_conflict_note);
+  assert.equal(fake.state.stripeInvoiceStatus, 'open');
+
+  // One error line per failed attempt, naming the invoice, the Stripe invoice, the payment intent
+  // and Stripe's error code; never Stripe's message or anything from the card.
+  assert.deepEqual(errors.mock.calls[0].arguments, [
+    `stripe webhook payment_intent.succeeded: could not void texted Stripe invoice in_texted (invoice ${invoice}, pi_test_1, code invoice_unexpected_state); flagged link_open`,
+  ]);
+  const text = loggedText(warned, errors, infos);
+  for (const leak of ['4242', 'last4', 'FPRINT-SECRET', 'ch_secret_charge', 'pm_card_secret', 'visa', '2031', 'Stripe said']) {
+    assert.ok(!text.includes(leak), leak);
+  }
+});
+
+test('alc-0xd: a link_open flag never hides paid_twice, and outranks underpaid', async () => {
+  const { db, fake, signedWebhook } = await setup();
+  const customer = await insertCustomer(db);
+  fake.state.voidError = Object.assign(new Error('nope'), { code: 'api_error' });
+  const errors = mock.method(console, 'error', () => {});
+  const warned = mock.method(console, 'warn', () => {});
+
+  // An earlier short payment left it underpaid; a full one then pays it, and the void fails.
+  const short = await insertInvoice(db, customer, { stripe_invoice_id: 'in_short' });
+  await signedWebhook(piEvent('payment_intent.succeeded', short, { id: 'pi_short', amount: 100 }));
+  assert.equal((await invoiceRow(db, short)).payment_conflict, 'underpaid');
+  await signedWebhook(piEvent('payment_intent.succeeded', short, { id: 'pi_full' }));
+  const shortRow = await invoiceRow(db, short);
+  assert.equal(shortRow.payment_status, 'paid');
+  assert.equal(shortRow.payment_conflict, 'link_open');
+  assert.equal(shortRow.payment_conflict_note.split('\n').length, 2);
+
+  // Paid, the void fails, then a second payment arrives: refund owed outranks the open link.
+  const twice = await insertInvoice(db, customer, { stripe_invoice_id: 'in_twice' });
+  await signedWebhook(piEvent('payment_intent.succeeded', twice, { id: 'pi_one' }));
+  await signedWebhook(piEvent('payment_intent.succeeded', twice, { id: 'pi_two' }));
+  errors.mock.restore();
+  warned.mock.restore();
+  const twiceRow = await invoiceRow(db, twice);
+  assert.equal(twiceRow.payment_conflict, 'paid_twice');
+  assert.match(twiceRow.payment_conflict_note, /in_twice could not be voided/);
+  assert.match(twiceRow.payment_conflict_note, /Payment pi_two paid \$45\.50 by card, but this invoice was already paid by card\. Refund needed\./);
+});
+
+test('alc-0xd: a texted Stripe invoice the customer also paid is not changed (its invoice.paid flags paid twice)', async () => {
+  const { db, fake, signedWebhook } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { total: 80, stripe_invoice_id: 'in_texted' });
+  fake.state.stripeInvoiceStatus = 'paid';
+  const warned = mock.method(console, 'warn', () => {});
+  await signedWebhook(piEvent('payment_intent.succeeded', invoice, { id: 'pi_app', amount: 8000 }));
+  await signedWebhook(invoicePaidEvent(invoice, 'in_texted'));
+  warned.mock.restore();
+
+  assert.equal(fake.find('invoices.voidInvoice').length, 0);
+  assert.equal(fake.find('invoices.del').length, 0);
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_status, 'paid');
+  assert.equal(row.stripe_payment_intent_id, 'pi_app');
+  assert.equal(row.payment_conflict, 'paid_twice');
+  assert.match(row.payment_conflict_note, /Stripe invoice in_texted paid \$80\.00 by card, but this invoice was already paid by card\. Refund needed\./);
+});
+
+test('alc-0xd acceptance 4: invoice.paid for the texted Stripe invoice itself never tries to void it', async () => {
+  const { db, fake, signedWebhook } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { total: 80, stripe_invoice_id: 'in_texted' });
+
+  assert.deepEqual(await signedWebhook(invoicePaidEvent(invoice, 'in_texted')), { status: 200, json: { received: true } });
+  await signedWebhook(invoicePaidEvent(invoice, 'in_texted')); // re-delivered
+
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_status, 'paid');
+  assert.equal(row.stripe_payment_intent_id, 'pi_texted');
+  assert.equal(row.payment_conflict, null);
+  for (const method of ['invoices.retrieve', 'invoices.voidInvoice', 'invoices.del']) {
+    assert.equal(fake.find(method).length, 0, method);
+  }
+});
+
 // ---------- Origin, auth, configuration ----------
 
 test('Origin: the webhook needs none; every other POST still does', async () => {

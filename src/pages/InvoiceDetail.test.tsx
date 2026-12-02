@@ -132,6 +132,23 @@ describe('InvoiceDetail payment conflict (alc-a3h)', () => {
     expect(within(alert).getByText('Stripe payment below the invoice total, review needed')).toBeVisible()
     expect(screen.queryByText('Paid twice, refund needed')).not.toBeInTheDocument()
   })
+
+  it('alc-0xd: shows a texted link the webhook could not void as needing a void in Stripe, not as paid twice', async () => {
+    state.invoice = invoice({
+      payment_status: 'paid',
+      payment_method: 'credit_card',
+      paid_at: '2026-12-02T15:00:00Z',
+      amount_paid: 80,
+      payment_conflict: 'link_open',
+      payment_conflict_note:
+        '2026-12-02: Payment pi_app settled this invoice, but its texted Stripe invoice in_texted could not be voided. Void it in Stripe so the customer cannot pay twice.',
+    })
+    renderPage()
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByText('Texted payment link still open, void it in Stripe')).toBeVisible()
+    expect(within(alert).getByText(/texted Stripe invoice in_texted could not be voided/)).toBeVisible()
+    expect(screen.queryByText('Paid twice, refund needed')).not.toBeInTheDocument()
+  })
 })
 
 describe('InvoiceDetail Mark Paid and Delete when the Stripe void fails (alc-a3h)', () => {

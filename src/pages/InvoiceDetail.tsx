@@ -255,8 +255,14 @@ export default function InvoiceDetail() {
 
 // alc-a3h: the webhook flags a Stripe payment it would not apply. paid_twice means money came in
 // for an invoice already settled (paid another way, refunded or deleted), so a refund is owed.
+// alc-0xd: link_open means a payment settled the invoice but its texted Stripe invoice could not be
+// voided, so the customer may still be able to pay that link.
+const CONFLICT_TITLES: Record<string, string> = {
+  underpaid: 'Stripe payment below the invoice total, review needed',
+  link_open: 'Texted payment link still open, void it in Stripe',
+}
 function PaymentConflict({ kind, note }: { kind: string; note: string | null }) {
-  const title = kind === 'underpaid' ? 'Stripe payment below the invoice total, review needed' : 'Paid twice, refund needed'
+  const title = CONFLICT_TITLES[kind] ?? 'Paid twice, refund needed'
   return (
     <div role="alert" className="mb-4 rounded-lg border-2 border-red-300 bg-red-50 px-4 py-3">
       <p className="font-semibold text-red-800">{title}</p>
