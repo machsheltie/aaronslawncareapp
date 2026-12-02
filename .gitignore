@@ -51,3 +51,6 @@ supabase/.temp/
 # Stray copies of env files and other "_- Copy" duplicates (never commit)
 *.env
 _- Copy*
+
+# Nested clone of the quote tool (credential audit 2026-12-02, Stacey q47)
+Quote_Generator/
