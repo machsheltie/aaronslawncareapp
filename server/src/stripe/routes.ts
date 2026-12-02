@@ -41,6 +41,7 @@ export type StripeLike = {
     finalizeInvoice(id: string): Promise<{ id?: string; hosted_invoice_url?: string | null }>;
     retrieve(id: string): Promise<{ id?: string; status?: string | null; total?: number | null; hosted_invoice_url?: string | null }>;
     voidInvoice(id: string): Promise<{ id?: string; status?: string | null }>;
+    del(id: string): Promise<unknown>;
   };
   invoiceItems: {
     create(
@@ -100,10 +101,13 @@ function getServiceLabels(serviceType: string): string {
  *   voided:       it was open or uncollectible (the customer could still pay it) and is now void.
  *   already_void: it was void before this call.
  *   paid:         the customer already paid it in Stripe. Nothing was changed; the caller decides.
- *   not_payable:  a draft (never sent, so not payable) or another status Stripe does not let a customer pay.
- *   missing:      Stripe does not know the id (e.g. imported from another Stripe mode or account).
+ *   draft_deleted: a draft (a send still in flight, or one that stopped before finalizing) is now
+ *                 deleted, so that send cannot finalize it and make it payable afterwards (alc-dud).
+ *   not_payable:  another status Stripe does not let a customer pay.
+ *   missing:      Stripe does not know the id (e.g. imported from another Stripe mode or account,
+ *                 or a draft already deleted).
  */
-export type StripeInvoiceVoidOutcome = 'voided' | 'already_void' | 'paid' | 'not_payable' | 'missing';
+export type StripeInvoiceVoidOutcome = 'voided' | 'already_void' | 'paid' | 'draft_deleted' | 'not_payable' | 'missing';
 
 // Statuses in which a customer can still pay a finalized Stripe invoice through its hosted link.
 const PAYABLE_STRIPE_INVOICE = new Set(['open', 'uncollectible']);
@@ -126,6 +130,12 @@ export async function voidPayableStripeInvoice(stripe: StripeLike, stripeInvoice
   }
   if (status === 'paid') return 'paid';
   if (status === 'void') return 'already_void';
+  if (status === 'draft') {
+    // Stripe deletes only drafts. If a send finalized it since the retrieve, this throws and the
+    // caller changes nothing; a retry then finds it open and voids it.
+    await stripe.invoices.del(stripeInvoiceId);
+    return 'draft_deleted';
+  }
   if (!status || !PAYABLE_STRIPE_INVOICE.has(status)) return 'not_payable';
   await stripe.invoices.voidInvoice(stripeInvoiceId);
   return 'voided';
@@ -426,6 +436,46 @@ export function registerStripeRoutes(
     json: { success: true, invoiceId, stripe_invoice_id: stripeInvoiceId, hosted_invoice_url: url },
   });
 
+  // ---------- alc-dud: a send never makes a payable link for a settled, deleted or processing invoice ----------
+  // Same parity as create-payment-intent: a paid or processing invoice gets no new payable link.
+  const NOT_SENDABLE = new Set(['paid', 'processing']);
+  const PROCESSING_ERROR = 'A payment for this invoice is already processing';
+  const WITHDRAW_FAILED =
+    'This invoice was paid, deleted or changed while it was being sent, and its Stripe invoice could not be cancelled. Check it in Stripe before the customer pays it.';
+  // A reply that stops a send before any Stripe call, or null to go on.
+  const unsendable = (invoice: { id: string; payment_status: string }): Reply | null =>
+    invoice.payment_status === 'paid'
+      ? alreadyPaid(invoice.id)
+      : invoice.payment_status === 'processing'
+        ? fail(409, PROCESSING_ERROR)
+        : null;
+
+  // The row is live, neither paid nor processing, and still holds this send's Stripe invoice.
+  async function stillSending(invoiceId: string, stripeInvoiceId: string): Promise<boolean> {
+    const row = await loadInvoice(invoiceId);
+    return Boolean(row && !row.deleted_at && !NOT_SENDABLE.has(row.payment_status) && row.stripe_invoice_id === stripeInvoiceId);
+  }
+
+  // The invoice was paid, deleted, began processing or was re-pointed while this send was making its
+  // Stripe invoice. That Stripe invoice is deleted (a draft), or voided if it was finalized after all,
+  // so it can never be paid. The exception is a row still sendable and holding it: a twin send (same
+  // idempotency key, same Stripe invoice) saved it first and finishes it.
+  async function abandonSend(stripe: StripeLike, invoiceId: string, stripeInvoiceId: string): Promise<Reply> {
+    const row = await loadInvoice(invoiceId);
+    const live = row && !row.deleted_at ? row : null;
+    if (!(live && !NOT_SENDABLE.has(live.payment_status) && live.stripe_invoice_id === stripeInvoiceId)) {
+      console.warn(`send-invoice: invoice ${invoiceId} changed while it was being sent; withdrawing Stripe invoice ${stripeInvoiceId}`);
+      try {
+        await voidPayableStripeInvoice(stripe, stripeInvoiceId);
+      } catch (err) {
+        // It may still be payable (if it was finalized after all), so the reply says so.
+        console.error(`send-invoice: could not withdraw Stripe invoice ${stripeInvoiceId} (invoice ${invoiceId}):`, errorMessage(err));
+        return fail(502, WITHDRAW_FAILED);
+      }
+    }
+    return (live && unsendable({ id: invoiceId, payment_status: live.payment_status })) || fail(409, INVOICE_CHANGED);
+  }
+
   // Inserts the unpaid app row. Two invoices numbered at once can collide on invoice_number; the
   // loser takes the next number. Throws on any other failure, before anything exists in Stripe.
   async function insertAppInvoice(invoiceId: string, job: JobData): Promise<void> {
@@ -522,24 +572,36 @@ export function registerStripeRoutes(
       );
       if (!created.id) throw new Error('Stripe returned no invoice id');
       stripeInvoiceId = created.id;
-      // Saved before finalize; the guard refuses if another send changed the row meanwhile.
+      // Saved before finalize; the guard refuses if another send changed the row meanwhile, or if
+      // it was paid, deleted or began processing a payment while the draft was being created.
       const { rows } = await db.query(
         `update invoices set stripe_invoice_id = $1, stripe_invoice_url = null
-         where id = $2 and stripe_invoice_id is not distinct from $3 and deleted_at is null returning id`,
+         where id = $2 and stripe_invoice_id is not distinct from $3 and deleted_at is null
+           and payment_status not in ('paid', 'processing')
+         returning id`,
         [stripeInvoiceId, invoice.id, invoice.stripe_invoice_id],
       );
-      if (rows.length === 0) return fail(409, INVOICE_CHANGED);
+      if (rows.length === 0) return abandonSend(stripe, invoice.id, stripeInvoiceId);
     }
 
     // Create the invoice first (empty draft), then attach the line item to it explicitly: Stripe
     // no longer pulls pending items into manual invoices. One line item per Stripe invoice.
-    if (needsItem) {
-      await stripe.invoiceItems.create(
-        { customer: await customer(), invoice: stripeInvoiceId, amount: cents, currency: 'usd', description: line.description },
-        { idempotencyKey: `send-invoice-item-${stripeInvoiceId}` },
-      );
+    // alc-dud: the row is read again just before finalize (finalizing makes it payable), and a
+    // failure here is checked against the row too: record-payment and delete-invoice delete a
+    // draft they find, so a Stripe error may only mean the invoice was settled meanwhile.
+    let finalized: Awaited<ReturnType<StripeLike['invoices']['finalizeInvoice']>> | null = null;
+    try {
+      if (needsItem) {
+        await stripe.invoiceItems.create(
+          { customer: await customer(), invoice: stripeInvoiceId, amount: cents, currency: 'usd', description: line.description },
+          { idempotencyKey: `send-invoice-item-${stripeInvoiceId}` },
+        );
+      }
+      if (await stillSending(invoice.id, stripeInvoiceId)) finalized = await stripe.invoices.finalizeInvoice(stripeInvoiceId);
+    } catch (err) {
+      if (await stillSending(invoice.id, stripeInvoiceId)) throw err;
     }
-    const finalized = await stripe.invoices.finalizeInvoice(stripeInvoiceId);
+    if (!finalized) return abandonSend(stripe, invoice.id, stripeInvoiceId);
     const url = finalized.hosted_invoice_url ?? null;
     await db.query('update invoices set stripe_invoice_url = $1 where id = $2 and stripe_invoice_id = $3', [
       url,
@@ -559,7 +621,8 @@ export function registerStripeRoutes(
     const jobId = isUuid(job.job_id) ? job.job_id : null;
 
     let invoice = (await liveInvoice(invoiceId)) ?? (jobId ? await liveInvoiceForJob(jobId) : undefined);
-    if (invoice?.payment_status === 'paid') return alreadyPaid(invoice.id);
+    const stop = invoice && unsendable(invoice);
+    if (stop) return stop;
 
     // Before the row: an unknown customer fails here, and nothing is written.
     const stripeCustomer = await ensureStripeCustomer(stripe, invoice?.customer_id ?? job.customer_id);
@@ -575,7 +638,8 @@ export function registerStripeRoutes(
       }
       invoice = (await liveInvoice(invoiceId)) ?? (jobId ? await liveInvoiceForJob(jobId) : undefined);
       if (!invoice) throw new Error('The invoice could not be saved');
-      if (invoice.payment_status === 'paid') return alreadyPaid(invoice.id);
+      const stopped = unsendable(invoice);
+      if (stopped) return stopped;
     }
 
     return issueStripeInvoice(stripe, invoice, {
@@ -589,7 +653,8 @@ export function registerStripeRoutes(
   async function sendExistingInvoice(stripe: StripeLike, existingInvoiceId: unknown): Promise<Reply> {
     const invoice = isUuid(existingInvoiceId) ? await liveInvoice(existingInvoiceId) : undefined;
     if (!invoice) return fail(404, 'Invoice not found');
-    if (invoice.payment_status === 'paid') return alreadyPaid(invoice.id);
+    const stop = unsendable(invoice);
+    if (stop) return stop;
 
     // Line item description: the job's service type, else the notes, else generic.
     let description: string;
@@ -682,12 +747,15 @@ export function registerStripeRoutes(
       }
 
       // The state checked above is repeated in the UPDATE: a webhook may have settled the invoice
-      // while Stripe was being called, and its record wins.
+      // while Stripe was being called, and its record wins. The Stripe invoice must also be the one
+      // just voided or deleted (alc-dud): a send may have saved a new one meanwhile, which this
+      // request never saw, and marking the row paid would leave that one payable.
       const { rows } = await db.query(
         `update invoices set payment_status = 'paid', payment_method = $2, paid_at = $3, amount_paid = total
          where id = $1 and payment_status in ('unpaid', 'failed') and deleted_at is null
+           and stripe_invoice_id is not distinct from $4
          returning id`,
-        [invoiceId, paymentMethod, now().toISOString()],
+        [invoiceId, paymentMethod, now().toISOString(), invoice.stripe_invoice_id],
       );
       if (rows.length === 0) {
         return fail(409, 'This invoice changed while the payment was being recorded. Reload and check it.');
@@ -716,10 +784,17 @@ export function registerStripeRoutes(
         return fail(409, 'The customer already paid this invoice through the texted payment link, so it was not deleted.');
       }
 
-      await db.query('update invoices set deleted_at = $2 where id = $1 and deleted_at is null', [
-        invoiceId,
-        now().toISOString(),
-      ]);
+      // Only if the row still holds the Stripe invoice handled above (alc-dud): a send may have saved
+      // a new one meanwhile, and deleting the row would leave that one payable.
+      const { rows } = await db.query(
+        `update invoices set deleted_at = $2
+         where id = $1 and deleted_at is null and stripe_invoice_id is not distinct from $3
+         returning id`,
+        [invoiceId, now().toISOString(), invoice.stripe_invoice_id],
+      );
+      if (rows.length === 0 && !(await loadInvoice(invoiceId))?.deleted_at) {
+        return fail(409, 'This invoice changed while it was being deleted. Reload and check it.');
+      }
       return { status: 200, json: { success: true, invoiceId, stripe_invoice: voided } };
     },
     { auth: true },

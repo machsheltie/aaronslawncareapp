@@ -56,12 +56,23 @@ function fakeStripe() {
     stripeInvoiceTotal: null as number | null,
     // Runs inside invoices.finalizeInvoice before it returns (alc-lwo).
     onFinalize: null as null | ((id: string) => Promise<void>),
+    // alc-dud: run inside invoices.create (after the draft exists) and invoiceItems.create (before
+    // the item is added): another request changing the invoice while a send is in flight.
+    onInvoiceCreate: null as null | ((id: string) => Promise<void>),
+    onInvoiceItem: null as null | ((invoiceId: string) => Promise<void>),
+    // alc-dud round 2: runs inside invoices.retrieve before it answers (lets a test hold one
+    // request's Stripe call), and a failure for invoices.del.
+    onInvoiceRetrieve: null as null | ((id: string) => Promise<void>),
+    delError: null as unknown,
   };
   // alc-lwo: the Stripe invoices this fake created, keyed by id, and Stripe's idempotency: the same
   // key returns the same invoice (or invoice item) instead of creating another.
   const created = new Map<string, { status: string; total: number }>();
   const byKey = new Map<string, string>();
   const itemKeys = new Set<string>();
+  // alc-dud: like Stripe, a deleted invoice is gone: retrieve, finalize and new items fail.
+  const deletedIds = new Set<string>();
+  const noSuchInvoice = (id: string) => Object.assign(new Error(`No such invoice: '${id}'`), { code: 'resource_missing' });
   let invoiceSeq = 0;
   const rec = (method: string, ...args: unknown[]) => {
     calls.push({ method, args });
@@ -108,11 +119,13 @@ function fakeStripe() {
         const id = `in_test_${++invoiceSeq}`;
         byKey.set(options.idempotencyKey, id);
         created.set(id, { status: 'draft', total: 0 });
+        if (state.onInvoiceCreate) await state.onInvoiceCreate(id);
         return { id };
       },
       async finalizeInvoice(id) {
         rec('invoices.finalizeInvoice', id);
         if (state.onFinalize) await state.onFinalize(id);
+        if (deletedIds.has(id)) throw noSuchInvoice(id);
         const inv = created.get(id);
         if (inv) {
           if (inv.status !== 'draft') throw Object.assign(new Error('This invoice is already finalized'), { code: 'invoice_unexpected_state' });
@@ -122,7 +135,9 @@ function fakeStripe() {
       },
       async retrieve(id) {
         rec('invoices.retrieve', id);
+        if (state.onInvoiceRetrieve) await state.onInvoiceRetrieve(id);
         if (state.stripeInvoiceRetrieveError) throw state.stripeInvoiceRetrieveError;
+        if (deletedIds.has(id)) throw noSuchInvoice(id);
         const inv = created.get(id);
         if (inv) return { id, status: inv.status, total: inv.total, hosted_invoice_url: inv.status === 'draft' ? null : hostedUrl(id) };
         return { id, status: state.stripeInvoiceStatus, total: state.stripeInvoiceTotal, hosted_invoice_url: `https://invoice.stripe.com/i/${id}` };
@@ -136,10 +151,26 @@ function fakeStripe() {
         else state.stripeInvoiceStatus = 'void';
         return { id, status: 'void' };
       },
+      // Stripe deletes only drafts; any other status is an error.
+      async del(id) {
+        rec('invoices.del', id);
+        if (state.delError) throw state.delError;
+        if (deletedIds.has(id)) throw noSuchInvoice(id);
+        const status = created.get(id)?.status ?? state.stripeInvoiceStatus;
+        if (status !== 'draft') {
+          throw Object.assign(new Error('You can only delete draft invoices.'), { code: 'invoice_unexpected_state' });
+        }
+        deletedIds.add(id);
+        const inv = created.get(id);
+        if (inv) inv.status = 'deleted';
+        return { id, object: 'invoice', deleted: true };
+      },
     },
     invoiceItems: {
       async create(params, options) {
         rec('invoiceItems.create', params, options);
+        if (state.onInvoiceItem) await state.onInvoiceItem(params.invoice);
+        if (deletedIds.has(params.invoice)) throw noSuchInvoice(params.invoice);
         if (options?.idempotencyKey && itemKeys.has(options.idempotencyKey)) return {};
         if (options?.idempotencyKey) itemKeys.add(options.idempotencyKey);
         const inv = created.get(params.invoice);
@@ -997,6 +1028,234 @@ test('send-invoice: a deleted invoice is not found', async () => {
   assert.equal(fake.calls.length, 0);
 });
 
+// ---------- send-invoice: settled, deleted or processing while a send is in flight (alc-dud) ----------
+
+const PROCESSING = { error: 'A payment for this invoice is already processing' };
+const CHANGED = { error: 'This invoice changed while it was being sent. Please try again.' };
+const newSend = (customer: string, extra: Record<string, unknown> = {}) => ({
+  invoiceId: NEW_ID,
+  jobData: { customer_id: customer, service_type: 'mowing', amount: 30, ...extra },
+});
+
+test('send-invoice: a cash payment recorded between the draft and finalize: never finalized, draft deleted, paid by cash', async () => {
+  // (1) recorded before the Stripe id is saved: the save does not apply to a paid row.
+  // (2) record-payment read the row before the id was saved, and its paid UPDATE lands after the
+  //     save: the re-read just before finalize catches it.
+  // (3) recorded after the save, through the route: record-payment deletes the draft itself.
+  for (const window of ['before save', 'after save', 'record-payment route after save'] as const) {
+    const { db, fake, sendInvoice, recordPayment } = await setup();
+    const customer = await insertCustomer(db);
+    let recorded: { status: number; json: any } | undefined;
+    if (window === 'before save') {
+      fake.state.onInvoiceCreate = async () => {
+        recorded = await recordPayment({ invoiceId: NEW_ID, paymentMethod: 'cash' });
+      };
+    } else if (window === 'after save') {
+      fake.state.onInvoiceItem = async () => {
+        await setRow(db, NEW_ID, { payment_status: 'paid', payment_method: 'cash', amount_paid: 30, paid_at: PAID_AT });
+      };
+    } else {
+      fake.state.onInvoiceItem = async () => {
+        recorded = await recordPayment({ invoiceId: NEW_ID, paymentMethod: 'cash' });
+      };
+    }
+
+    const res = await sendInvoice(newSend(customer));
+    assert.deepEqual(res, { status: 200, json: { error: 'Invoice already paid', alreadyPaid: true, invoiceId: NEW_ID } }, window);
+    assert.equal(fake.find('invoices.finalizeInvoice').length, 0, `${window}: never finalized`);
+    assert.equal(fake.created.get('in_test_1')?.status, 'deleted', `${window}: the draft is deleted`);
+    if (recorded) assert.equal(recorded.status, 200, window);
+    const row = await invoiceRow(db, NEW_ID);
+    assert.equal(row.payment_status, 'paid', window);
+    assert.equal(row.payment_method, 'cash', window);
+    assert.equal(row.stripe_invoice_url, null, window);
+    if (window === 'before save') assert.equal(row.stripe_invoice_id, null, 'the paid row never got the Stripe id');
+  }
+});
+
+test('send-invoice: a cash payment recorded while Stripe finalizes deletes the draft first; finalize fails and cash stands', async () => {
+  const { db, fake, sendInvoice, recordPayment } = await setup();
+  const customer = await insertCustomer(db);
+  let recorded: { status: number; json: any } | undefined;
+  fake.state.onFinalize = async () => {
+    recorded = await recordPayment({ invoiceId: NEW_ID, paymentMethod: 'cash' });
+  };
+  const res = await sendInvoice(newSend(customer));
+  assert.deepEqual(recorded, { status: 200, json: { success: true, invoiceId: NEW_ID, stripe_invoice: 'draft_deleted' } });
+  assert.deepEqual(res, { status: 200, json: { error: 'Invoice already paid', alreadyPaid: true, invoiceId: NEW_ID } });
+  assert.equal(fake.created.get('in_test_1')?.status, 'deleted', 'never opened, so never payable');
+  const row = await invoiceRow(db, NEW_ID);
+  assert.equal(row.payment_method, 'cash');
+  assert.equal(row.stripe_invoice_url, null);
+});
+
+test('send-invoice: an invoice deleted between the draft and finalize gets no finalized Stripe invoice', async () => {
+  for (const window of ['before save', 'after save'] as const) {
+    const { db, fake, sendInvoice, deleteInvoice } = await setup();
+    const customer = await insertCustomer(db);
+    let deleted: { status: number; json: any } | undefined;
+    const hook = async () => {
+      deleted = await deleteInvoice({ invoiceId: NEW_ID });
+    };
+    if (window === 'before save') fake.state.onInvoiceCreate = hook;
+    else fake.state.onInvoiceItem = hook;
+
+    const res = await sendInvoice(newSend(customer));
+    assert.deepEqual(res, { status: 409, json: CHANGED }, window);
+    assert.equal(deleted?.status, 200, window);
+    assert.equal(fake.find('invoices.finalizeInvoice').length, 0, `${window}: never finalized`);
+    assert.equal(fake.created.get('in_test_1')?.status, 'deleted', `${window}: the draft is deleted`);
+    assert.ok((await invoiceRow(db, NEW_ID)).deleted_at instanceof Date, window);
+  }
+});
+
+test('send-invoice refuses 409 while a payment is processing, new or existing, before any Stripe call', async () => {
+  const { db, fake, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  const job = await insertJob(db, customer, 'mowing');
+  const id = await insertInvoice(db, customer, { job_id: job, payment_status: 'processing', stripe_invoice_id: 'in_prev' });
+  const before = await invoiceRow(db, id);
+  const jobData = { customer_id: customer, job_id: job, service_type: 'mowing', amount: 30 };
+
+  assert.deepEqual(await sendInvoice({ existingInvoiceId: id }), { status: 409, json: PROCESSING }, 'existing');
+  assert.deepEqual(await sendInvoice({ invoiceId: id, jobData }), { status: 409, json: PROCESSING }, 'new, retried id');
+  assert.deepEqual(await sendInvoice({ invoiceId: NEW_ID, jobData }), { status: 409, json: PROCESSING }, 'new, same job');
+  assert.equal(fake.calls.length, 0, 'no Stripe call');
+  assert.deepEqual(await invoiceRow(db, id), before);
+  assert.equal(await invoiceRow(db, NEW_ID), undefined);
+});
+
+test('send-invoice: the Stripe id is not saved on a row that became processing or paid meanwhile', async () => {
+  for (const change of ['processing', 'paid'] as const) {
+    for (const kind of ['new', 'existing'] as const) {
+      const label = `${change}, ${kind}`;
+      const { db, fake, sendInvoice, signedWebhook } = await setup();
+      const customer = await insertCustomer(db);
+      // An existing invoice whose old Stripe invoice was voided, so the send makes a new one.
+      const id = kind === 'new' ? NEW_ID : await insertInvoice(db, customer, { total: 30, stripe_invoice_id: 'in_prev' });
+      fake.state.stripeInvoiceStatus = 'void';
+      fake.state.onInvoiceCreate = async () => {
+        const event = piEvent(`payment_intent.${change === 'paid' ? 'succeeded' : 'processing'}`, id, {
+          amount: 3000,
+          payment_method_types: ['us_bank_account'],
+        });
+        assert.equal((await signedWebhook(event)).status, 200, label);
+      };
+
+      const res = await sendInvoice(kind === 'new' ? newSend(customer) : { existingInvoiceId: id });
+      assert.deepEqual(
+        res,
+        change === 'paid'
+          ? { status: 200, json: { error: 'Invoice already paid', alreadyPaid: true, invoiceId: id } }
+          : { status: 409, json: PROCESSING },
+        label,
+      );
+      const row = await invoiceRow(db, id);
+      assert.equal(row.payment_status, change, label);
+      assert.equal(row.stripe_invoice_id, kind === 'new' ? null : 'in_prev', `${label}: the UPDATE did not apply`);
+      assert.equal(fake.find('invoices.finalizeInvoice').length, 0, label);
+      assert.equal(fake.created.get('in_test_1')?.status, 'deleted', label);
+    }
+  }
+});
+
+test('send-invoice: a send that loses the save to a twin send of the same Stripe invoice leaves that draft alone', async () => {
+  const { db, fake, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  // The twin (same idempotency key, so the same Stripe invoice) saved the id first.
+  fake.state.onInvoiceCreate = async (stripeId) => {
+    await setRow(db, NEW_ID, { stripe_invoice_id: stripeId });
+  };
+  assert.deepEqual(await sendInvoice(newSend(customer)), { status: 409, json: CHANGED });
+  assert.equal(fake.find('invoices.del').length, 0);
+  assert.equal(fake.created.get('in_test_1')?.status, 'draft', 'the twin still finishes it');
+});
+
+// alc-dud round 2: the ordering the send's own checks cannot see. record-payment / delete-invoice
+// reads the row while it still holds the old Stripe id, the send then saves its new id and passes
+// its last check, and only then does the route write. The route's write must not apply.
+test('record-payment and delete-invoice that read the old Stripe id, then write after a send passed its last check, change nothing (409)', async () => {
+  const expected = {
+    'record-payment': 'This invoice changed while the payment was being recorded. Reload and check it.',
+    'delete-invoice': 'This invoice changed while it was being deleted. Reload and check it.',
+  };
+  for (const route of ['record-payment', 'delete-invoice'] as const) {
+    const { db, fake, sendInvoice, recordPayment, deleteInvoice } = await setup();
+    const customer = await insertCustomer(db);
+    // Texted before at a since-voided link, so the resend makes a new Stripe invoice (in_test_1).
+    const id = await insertInvoice(db, customer, { total: 30, stripe_invoice_id: 'in_prev' });
+    fake.state.stripeInvoiceStatus = 'void';
+    const settle = () => (route === 'record-payment' ? recordPayment({ invoiceId: id, paymentMethod: 'cash' }) : deleteInvoice({ invoiceId: id }));
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let pending: Promise<{ status: number; json: any }> | undefined;
+    let settled: { status: number; json: any } | undefined;
+    fake.state.onInvoiceCreate = async () => {
+      // 1. The route reads the row (still in_prev) and asks Stripe about in_prev; that answer is held.
+      fake.state.onInvoiceRetrieve = async (stripeId) => {
+        if (stripeId === 'in_prev') await held;
+      };
+      const before = fake.find('invoices.retrieve').length;
+      pending = settle();
+      for (let i = 0; fake.find('invoices.retrieve').length === before; i++) {
+        assert.ok(i < 1000, `${route} reached Stripe`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+    // 2. The send saved in_test_1 and passed its last check; now the route finishes and writes.
+    fake.state.onFinalize = async () => {
+      release();
+      settled = await pending;
+    };
+
+    const sent = await sendInvoice({ existingInvoiceId: id });
+    assert.deepEqual(settled, { status: 409, json: { error: expected[route] } }, route);
+    assert.equal(sent.status, 200, route);
+    assert.equal(sent.json.stripe_invoice_id, 'in_test_1', route);
+    // Never "settled in the app with a payable Stripe invoice": the row is untouched and holds the link.
+    const row = await invoiceRow(db, id);
+    assert.equal(row.payment_status, 'unpaid', route);
+    assert.equal(row.deleted_at, null, route);
+    assert.equal(row.stripe_invoice_id, 'in_test_1', route);
+    assert.equal(fake.created.get('in_test_1')?.status, 'open', route);
+
+    // The client reloads and tries again: now the new link is voided first.
+    fake.state.onInvoiceRetrieve = null;
+    const again = await settle();
+    assert.equal(again.status, 200, route);
+    assert.equal(again.json.stripe_invoice, 'voided', route);
+    assert.equal(fake.created.get('in_test_1')?.status, 'void', route);
+    const after = await invoiceRow(db, id);
+    if (route === 'record-payment') assert.equal(after.payment_method, 'cash');
+    else assert.ok(after.deleted_at instanceof Date);
+  }
+});
+
+test('send-invoice: a Stripe invoice it cannot withdraw after the invoice changed is a 502 that says so', async () => {
+  const { db, fake, sendInvoice, recordPayment } = await setup();
+  const customer = await insertCustomer(db);
+  fake.state.onInvoiceCreate = async () => {
+    assert.equal((await recordPayment({ invoiceId: NEW_ID, paymentMethod: 'cash' })).status, 200);
+  };
+  fake.state.delError = new Error('An error occurred with our connection to Stripe.');
+  const errors = mock.method(console, 'error', () => {});
+  const warns = mock.method(console, 'warn', () => {});
+  const res = await sendInvoice(newSend(customer));
+  errors.mock.restore();
+  warns.mock.restore();
+  assert.deepEqual(res, {
+    status: 502,
+    json: {
+      error:
+        'This invoice was paid, deleted or changed while it was being sent, and its Stripe invoice could not be cancelled. Check it in Stripe before the customer pays it.',
+    },
+  });
+  assert.equal(fake.find('invoices.finalizeInvoice').length, 0);
+  assert.match(String(errors.mock.calls[0].arguments.join(' ')), /could not withdraw Stripe invoice in_test_1/);
+  assert.equal((await invoiceRow(db, NEW_ID)).payment_method, 'cash');
+});
+
 // ---------- webhook ----------
 
 const piEvent = (type: string, invoiceId: string | undefined, extra: Record<string, unknown> = {}) => ({
@@ -1402,12 +1661,14 @@ test('record-payment: a Stripe invoice the customer already paid is 409 and noth
 test('record-payment: already void, draft, unknown to Stripe, or no Stripe invoice: records without voiding', async () => {
   const { db, fake, recordPayment } = await setup();
   const customer = await insertCustomer(db);
+  // alc-dud: a draft (a send still in flight) is deleted, so that send cannot finalize it afterwards.
   for (const status of ['void', 'draft']) {
     fake.state.stripeInvoiceStatus = status;
     const invoice = await insertInvoice(db, customer, { stripe_invoice_id: `in_${status}` });
-    assert.equal((await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' })).json.stripe_invoice, status === 'void' ? 'already_void' : 'not_payable');
+    assert.equal((await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' })).json.stripe_invoice, status === 'void' ? 'already_void' : 'draft_deleted');
     assert.equal((await invoiceRow(db, invoice)).payment_status, 'paid', status);
   }
+  assert.deepEqual(fake.find('invoices.del').map((c) => c.args[0]), ['in_draft']);
   fake.state.stripeInvoiceRetrieveError = Object.assign(new Error('No such invoice'), { code: 'resource_missing' });
   const missing = await insertInvoice(db, customer, { stripe_invoice_id: 'in_other_mode' });
   const warned = mock.method(console, 'warn', () => {});
