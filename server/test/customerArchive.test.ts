@@ -206,7 +206,7 @@ test('the migration is additive: existing rows survive, soft-deleted customers b
   const pg = new PGlite();
   const db = wrapPglite(pg);
   const dir = new URL('../migrations/', import.meta.url);
-  await runMigrations(db, dir, (f) => f !== '003_customer_archive.sql');
+  await runMigrations(db, dir, (f) => f !== '003_customer_archive.sql' && f !== '011_customer_soft_delete_archives.sql');
 
   const one = async (sql: string, p: unknown[] = []) => (await db.query<{ id: string }>(sql, p)).rows[0].id;
   const live = await one(`insert into customers (name, phone, property_address) values ('Live', '1', 'a') returning id`);
@@ -229,7 +229,7 @@ test('the migration is additive: existing rows survive, soft-deleted customers b
   });
   const before = await counts();
 
-  assert.deepEqual(await runMigrations(db, dir), ['003_customer_archive.sql']);
+  assert.deepEqual(await runMigrations(db, dir), ['003_customer_archive.sql', '011_customer_soft_delete_archives.sql']);
   assert.deepEqual(await counts(), before);
 
   const rows = await db.query<{ name: string; archived: boolean }>('select name, archived_at is not null as archived from customers order by name');
@@ -329,4 +329,50 @@ test('/api/query: archive and unarchive through the app\'s own update; archived 
   assert.equal(restore.status, 200);
   const back = await query({ table: 'customers', action: 'select', select: 'name', filters: [{ col: 'archived_at', op: 'is', value: null }], order: [{ col: 'name', ascending: true }] });
   assert.deepEqual(back.json.data, [{ name: 'Ann' }, { name: 'Bob' }]);
+});
+
+// ---- alc-qbw: leftovers ----
+
+test('setting deleted_at (a cached old app copy "deleting" a customer) archives them and pauses their schedules', async () => {
+  const db = await createTestDb({ business: true });
+  dbs.push(db);
+  const s = await seed(db);
+
+  await db.query('update customers set deleted_at = now() where id = $1', [s.customer]);
+
+  const c = await db.query<{ archived: boolean; deleted_at: string }>(
+    'select archived_at is not null as archived, deleted_at from customers where id = $1',
+    [s.customer],
+  );
+  assert.equal(c.rows[0].archived, true);
+  const sched = await db.query<{ is_active: boolean }>('select is_active from recurring_schedules where id = $1', [s.schedule]);
+  assert.equal(sched.rows[0].is_active, false);
+  const status = async (id: string) =>
+    (await db.query<{ status: string }>('select status from jobs where id = $1', [id])).rows[0].status;
+  assert.equal(await status(s.jobs.next), 'cancelled');
+  assert.equal(await status(s.jobs.past), 'completed');
+  // Another customer is untouched.
+  assert.equal(await status(s.jobs.otherNext), 'scheduled');
+  assert.equal(
+    (await db.query<{ archived_at: string | null }>('select archived_at from customers where id = $1', [s.other])).rows[0].archived_at,
+    null,
+  );
+});
+
+test('/api/query: a delete on customers is refused even by id, and their photos and notes stay', async () => {
+  const db = await createTestDb({ business: true });
+  dbs.push(db);
+  const query = await appFor(db);
+  const id = (await db.query<{ id: string }>(`insert into customers (name, phone, property_address) values ('Typo', '1', 'x') returning id`)).rows[0].id;
+  await db.query(`insert into photos (customer_id, photo_type, storage_path) values ($1, 'before', 'a/b.jpg')`, [id]);
+  await db.query(`insert into customer_communications (customer_id, note) values ($1, 'hi')`, [id]);
+
+  for (const filters of [[{ col: 'id', op: 'eq', value: id }], [{ col: 'id', op: 'in', value: [id] }]]) {
+    const res = await query({ table: 'customers', action: 'delete', filters });
+    assert.equal(res.status, 400, JSON.stringify(res.json));
+    assert.equal(res.json.error?.code, 'DELETE_NOT_ALLOWED');
+  }
+  assert.equal(await count(db, 'customers'), 1);
+  assert.equal(await count(db, 'photos'), 1);
+  assert.equal(await count(db, 'customer_communications'), 1);
 });

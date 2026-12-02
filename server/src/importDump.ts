@@ -116,6 +116,13 @@ export async function importDump(
       counts[t] = block.rows.length;
     }
 
+    // The old app removed a customer by setting deleted_at; the new one archives. Do it once, after the
+    // schedules are in, so the archive trigger pauses them (a schedule cannot be inserted active for an
+    // archived customer).
+    if (blocks.has('public.customers')) {
+      await db.query('update public.customers set archived_at = deleted_at where deleted_at is not null and archived_at is null');
+    }
+
     const authUsers = blocks.get('auth.users');
     if (authUsers) {
       const col = (n: string) => {

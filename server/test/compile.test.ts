@@ -436,9 +436,9 @@ test('delete with returning embeds; listed columns and many-embeds correlate to 
     shape: 'rows',
   });
   assert.equal(
-    c({ table: 'customers', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 'c' }], returning: 'id, jobs(*)' }).text,
-    'with m as (delete from "customers" t0 where t0."id" = $1 returning *) select m."id", ' +
-      `coalesce((select json_agg(row_to_json(t1)) from "jobs" t1 where t1."customer_id" = m."id"), '[]'::json) as "jobs" from m`,
+    c({ table: 'equipment', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 'c' }], returning: 'id, maintenance_log(*)' }).text,
+    'with m as (delete from "equipment" t0 where t0."id" = $1 returning *) select m."id", ' +
+      `coalesce((select json_agg(row_to_json(t1)) from "maintenance_log" t1 where t1."equipment_id" = m."id"), '[]'::json) as "maintenance_log" from m`,
   );
   rejects({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 1 }], returning: 'id, customers(secret)' }, 400, 'UNKNOWN_COLUMN');
   rejects({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 1 }], returning: 'id, nope(id)' }, 400, 'UNKNOWN_RELATION');
@@ -533,4 +533,10 @@ test('onConflict is only for inserts, and only the value ignore', () => {
   assert.throws(() => c({ table: 'jobs', action: 'insert', values: { notes: 'x' }, onConflict: 'update' }), /onConflict/);
   // absent behaves as before
   assert.equal(c({ table: 'jobs', action: 'insert', values: { notes: 'x' }, onConflict: undefined }).text, 'insert into "jobs" ("notes") values ($1)');
+});
+
+test('a delete on customers is refused outright, even by id (alc-qbw)', () => {
+  for (const filters of [[{ col: 'id', op: 'eq', value: 'c' }], [{ col: 'id', op: 'in', value: ['c'] }]]) {
+    rejects({ table: 'customers', action: 'delete', filters }, 400, 'DELETE_NOT_ALLOWED');
+  }
 });

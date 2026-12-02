@@ -359,6 +359,9 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
     return { text, values: p.values, shape: 'bulk', maxRows: max };
   }
 
+  // Customers are archived, never deleted (alc-krf, alc-qbw): a delete would cascade away their photos,
+  // notes, services and schedules. Archive is an update of archived_at.
+  if (table === 'customers') fail('DELETE_NOT_ALLOWED', 'customers cannot be deleted; archive them instead');
   if (q.values !== undefined) fail('UNSUPPORTED', 'delete does not take values');
   if (!hasFilters) fail('MISSING_FILTER', 'delete requires at least one filter');
   requireDeleteById(q.filters as unknown[]);

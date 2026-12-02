@@ -184,27 +184,28 @@ test('mutations without returning give data null; filters, in, count', async () 
   const ordered = await query({ table: 'customers', action: 'select', select: 'name', order: [{ col: 'name', ascending: false }], limit: 2 });
   assert.deepEqual(ordered.json.data, [{ name: 'C' }, { name: 'B' }]);
 
-  const a = await query({ table: 'customers', action: 'select', select: 'id', filters: [{ col: 'name', op: 'eq', value: 'A' }], single: 'one' });
-  const aId = (a.json.data as { id: string }).id;
-  const del = await query({ table: 'customers', action: 'delete', filters: [{ col: 'id', op: 'eq', value: aId }] });
+  await query({ table: 'equipment', action: 'insert', values: [{ name: 'Mower' }, { name: 'Edger' }] });
+  const e = await query({ table: 'equipment', action: 'select', select: 'id', filters: [{ col: 'name', op: 'eq', value: 'Mower' }], single: 'one' });
+  const eId = (e.json.data as { id: string }).id;
+  const del = await query({ table: 'equipment', action: 'delete', filters: [{ col: 'id', op: 'eq', value: eId }] });
   assert.deepEqual(del.json, { data: null });
-  const left = await query({ table: 'customers', action: 'select', count: 'exact', head: true });
-  assert.equal(left.json.count, 2);
+  const left = await query({ table: 'equipment', action: 'select', count: 'exact', head: true });
+  assert.equal(left.json.count, 1);
 });
 
 test('a delete with no id filter, or a filter that matches every row, is a 400 and deletes nothing', async () => {
   const { query } = await setup();
-  await query({ table: 'customers', action: 'insert', values: [{ name: 'A' }, { name: 'B' }, { name: 'C' }] });
-  const count = async () => (await query({ table: 'customers', action: 'select', count: 'exact', head: true })).json.count;
+  await query({ table: 'equipment', action: 'insert', values: [{ name: 'A' }, { name: 'B' }, { name: 'C' }] });
+  const count = async () => (await query({ table: 'equipment', action: 'select', count: 'exact', head: true })).json.count;
   assert.equal(await count(), 3);
 
   const bodies: unknown[] = [
-    { table: 'customers', action: 'delete' },
-    { table: 'customers', action: 'delete', filters: [] },
-    { table: 'customers', action: 'delete', filters: [{ col: 'name', op: 'ilike', value: '%' }] },
-    { table: 'customers', action: 'delete', filters: [{ col: 'name', op: 'neq', value: 'zzz' }] },
-    { table: 'customers', action: 'delete', filters: [{ not: { col: 'name', op: 'eq', value: 'zzz' } }] },
-    { table: 'customers', action: 'delete', filters: [{ col: 'id', op: 'neq', value: '00000000-0000-0000-0000-000000000000' }] },
+    { table: 'equipment', action: 'delete' },
+    { table: 'equipment', action: 'delete', filters: [] },
+    { table: 'equipment', action: 'delete', filters: [{ col: 'name', op: 'ilike', value: '%' }] },
+    { table: 'equipment', action: 'delete', filters: [{ col: 'name', op: 'neq', value: 'zzz' }] },
+    { table: 'equipment', action: 'delete', filters: [{ not: { col: 'name', op: 'eq', value: 'zzz' } }] },
+    { table: 'equipment', action: 'delete', filters: [{ col: 'id', op: 'neq', value: '00000000-0000-0000-0000-000000000000' }] },
   ];
   for (const body of bodies) {
     const res = await query(body);

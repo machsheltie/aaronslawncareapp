@@ -199,3 +199,31 @@ test('importDump insert failures name the table and SQLSTATE but not the offendi
     await db.close();
   }
 });
+
+test('importDump archives customers that were soft-deleted, and pauses their schedules', async () => {
+  const db = await createTestDb({ business: true });
+  try {
+    const sql = [
+      'COPY public.customers (id, name, phone, property_address, deleted_at) FROM stdin;',
+      row(C1, 'Ann Test', '555-0001', '1 Elm St', '2026-02-01 00:00:00+00'),
+      row(C2, 'Bob Test', '555-0002', '2 Oak St', null),
+      '\\.',
+      '',
+      'COPY public.recurring_schedules (id, customer_id, service_type, frequency, start_date) FROM stdin;',
+      row(S1, C1, 'mowing', 'weekly', '2026-04-01'),
+      '\\.',
+      '',
+    ].join('\n');
+    await importDump(db, sql, { replace: true });
+    const r = await db.query<{ name: string; archived_at: string | null; deleted_at: string | null }>(
+      'select name, archived_at, deleted_at from customers order by name',
+    );
+    assert.ok(r.rows[0].archived_at, 'soft-deleted customer is archived');
+    assert.equal(new Date(r.rows[0].archived_at!).getTime(), new Date(r.rows[0].deleted_at!).getTime());
+    assert.equal(r.rows[1].archived_at, null);
+    const s = await db.query<{ is_active: boolean }>('select is_active from recurring_schedules where id = $1', [S1]);
+    assert.equal(s.rows[0].is_active, false);
+  } finally {
+    await db.close();
+  }
+});
