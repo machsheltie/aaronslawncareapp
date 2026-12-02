@@ -453,3 +453,19 @@ test('bad requests', () => {
   rejects(sel({ order: [{ col: 'id', ascending: 'yes' }] }), 400, 'BAD_REQUEST');
   rejects(sel({ select: 'a(' }), 400, 'BAD_SELECT');
 });
+
+test('insert with onConflict ignore adds on conflict do nothing before returning', () => {
+  const q = c({ table: 'customers', action: 'insert', values: [{ name: 'A' }, { name: 'B' }], onConflict: 'ignore', returning: 'id' });
+  assert.equal(q.text, 'insert into "customers" ("name") values ($1), ($2) on conflict do nothing returning "id"');
+  assert.deepEqual(q.values, ['A', 'B']);
+  const embed = c({ table: 'jobs', action: 'insert', values: { notes: 'x' }, onConflict: 'ignore', returning: '*, customers(name)' });
+  assert.match(embed.text, /^with m as \(insert into "jobs" \("notes"\) values \(\$1\) on conflict do nothing returning \*\) select /);
+});
+
+test('onConflict is only for inserts, and only the value ignore', () => {
+  assert.throws(() => c({ table: 'jobs', action: 'update', values: { notes: 'x' }, filters: [{ col: 'id', op: 'eq', value: '1' }], onConflict: 'ignore' }), /onConflict/);
+  assert.throws(() => c({ table: 'jobs', action: 'select', onConflict: 'ignore' }), /onConflict/);
+  assert.throws(() => c({ table: 'jobs', action: 'insert', values: { notes: 'x' }, onConflict: 'update' }), /onConflict/);
+  // absent behaves as before
+  assert.equal(c({ table: 'jobs', action: 'insert', values: { notes: 'x' }, onConflict: undefined }).text, 'insert into "jobs" ("notes") values ($1)');
+});

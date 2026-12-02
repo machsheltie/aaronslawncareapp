@@ -342,3 +342,21 @@ test('other postgres errors are 503 DB_UNAVAILABLE, logged server-side, with no 
     logged.mock.restore();
   }
 });
+
+test('insert with onConflict ignore skips rows that hit a unique index, without an error (alc-h49)', async () => {
+  const { db, query } = await setup();
+  await db.query('create unique index jobs_status_date on jobs (status, scheduled_date)');
+  const row = (status: string, scheduled_date: string) => ({ status, scheduled_date });
+  const first = await query({ table: 'jobs', action: 'insert', values: [row('a', '2026-06-03'), row('a', '2026-06-10')], onConflict: 'ignore', returning: 'status, scheduled_date' });
+  assert.equal(first.status, 200);
+  assert.equal((first.json.data as unknown[]).length, 2);
+  // one new row and one duplicate: the duplicate is skipped, the new row still lands
+  const second = await query({ table: 'jobs', action: 'insert', values: [row('a', '2026-06-10'), row('a', '2026-06-17')], onConflict: 'ignore', returning: 'scheduled_date' });
+  assert.equal(second.status, 200);
+  assert.deepEqual(second.json.data, [{ scheduled_date: '2026-06-17' }]);
+  assert.equal((await db.query('select 1 from jobs')).rows.length, 3);
+  // without the option the same duplicate is still rejected
+  const plain = await query({ table: 'jobs', action: 'insert', values: row('a', '2026-06-03') });
+  assert.equal(plain.status, 400);
+  assert.equal(plain.json.error?.code, '23505');
+});

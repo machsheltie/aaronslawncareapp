@@ -21,6 +21,8 @@ export type QueryRequest = {
   head?: boolean;
   values?: Record<string, unknown> | Record<string, unknown>[];
   returning?: string;
+  // Inserts only: 'ignore' skips rows that hit a unique index instead of failing (on conflict do nothing).
+  onConflict?: 'ignore';
 };
 
 export type CompiledQuery = { text: string; values: unknown[]; shape: 'rows' | 'count' };
@@ -155,6 +157,7 @@ function selectList(node: SelectNode, schema: Schema, table: string, base: 't0' 
 function compileSelect(q: Record<string, unknown>, schema: Schema, table: string, p: Params): CompiledQuery {
   const t = tableIdent(schema, table);
   if (q.values !== undefined || q.returning !== undefined) fail('UNSUPPORTED', 'values/returning are for mutations');
+  if (q.onConflict !== undefined) fail('UNSUPPORTED', 'onConflict is only supported on insert');
   if (q.limit !== undefined && (!Number.isInteger(q.limit) || (q.limit as number) < 1 || (q.limit as number) > 1000)) {
     fail('BAD_LIMIT', 'limit must be an integer from 1 to 1000');
   }
@@ -234,7 +237,10 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
     if (given(q[k])) fail('UNSUPPORTED', `${k} is only supported on select`);
   }
   // `select` is ignored on mutations: `returning` says which columns come back.
+  if (q.onConflict !== undefined && q.action !== 'insert') fail('UNSUPPORTED', 'onConflict is only supported on insert');
+  if (q.onConflict !== undefined && q.onConflict !== 'ignore') fail('BAD_REQUEST', "onConflict must be 'ignore'");
   if (q.action === 'insert') {
+    const onConflict = q.onConflict === 'ignore' ? ' on conflict do nothing' : '';
     if (given(q.filters)) fail('UNSUPPORTED', 'insert does not take filters');
     const rows = Array.isArray(q.values) ? q.values : [q.values];
     if (rows.length === 0 || !rows.every(isObject)) fail('BAD_VALUES', 'values must be an object or a non-empty array of objects');
@@ -243,13 +249,13 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
     const quoted = keys.map((k) => col(schema, table, k));
     if (keys.length === 0) {
       if (rows.length > 1) fail('BAD_VALUES', 'multiple empty rows are not supported');
-      return { text: withReturning(`insert into ${t} default values`, q, schema, table), values: p.values, shape: 'rows' };
+      return { text: withReturning(`insert into ${t} default values${onConflict}`, q, schema, table), values: p.values, shape: 'rows' };
     }
     const tuples = (rows as Record<string, unknown>[]).map(
       (r) => `(${keys.map((k) => (Object.hasOwn(r, k) ? p.add(bindValue(schema, table, k, r[k])) : 'default')).join(', ')})`,
     );
     return {
-      text: withReturning(`insert into ${t} (${quoted.join(', ')}) values ${tuples.join(', ')}`, q, schema, table),
+      text: withReturning(`insert into ${t} (${quoted.join(', ')}) values ${tuples.join(', ')}${onConflict}`, q, schema, table),
       values: p.values,
       shape: 'rows',
     };
