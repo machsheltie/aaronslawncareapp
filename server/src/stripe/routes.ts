@@ -18,6 +18,7 @@ export type StripeLike = {
       payment_method_options?: { us_bank_account: { financial_connections: { permissions: Array<'payment_method'> } } };
     }): Promise<{ id: string; status: string; client_secret: string | null }>;
     retrieve(id: string): Promise<{ status: string; payment_method_types: string[] }>;
+    cancel(id: string): Promise<unknown>;
   };
   customers: {
     create(params: { name: string; phone: string; email: string; metadata: Metadata }): Promise<{ id: string }>;
@@ -49,6 +50,9 @@ export type StripeLike = {
 const WEBHOOK_BODY_LIMIT = 1_000_000;
 // Stored-intent statuses that mean money is moving or has moved; no second intent then.
 const IN_PROGRESS = new Set(['processing', 'requires_action', 'succeeded']);
+// Statuses Stripe lets us cancel; a superseded stored intent in one of these is cancelled.
+const CANCELABLE = new Set(['requires_payment_method', 'requires_confirmation', 'requires_capture']);
+const IN_PROGRESS_ERROR = 'A payment for this invoice is already in progress';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Supabase answered a non-uuid id with a query error, which the functions treated as "not found".
@@ -135,6 +139,15 @@ export function registerStripeRoutes(
 
   // ---------- create-payment-intent ----------
 
+  // Best effort: a failed cancel is logged by ids only (Stripe's message is not logged) and swallowed.
+  async function cancelQuietly(stripe: StripeLike, paymentIntentId: string, invoiceId: string): Promise<void> {
+    try {
+      await stripe.paymentIntents.cancel(paymentIntentId);
+    } catch {
+      console.warn(`create-payment-intent: could not cancel payment intent ${paymentIntentId} (invoice ${invoiceId})`);
+    }
+  }
+
   r.add(
     'POST',
     '/api/stripe/create-payment-intent',
@@ -162,18 +175,19 @@ export function registerStripeRoutes(
         // know the id (resource_missing: e.g. an imported id from another Stripe mode or account),
         // it counts as no stored intent; any other retrieve failure fails closed with a 500 rather
         // than risk a second charge.
-        if (invoice.stripe_payment_intent_id) {
+        const storedId = invoice.stripe_payment_intent_id;
+        let supersededStatus: string | null = null;
+        if (storedId) {
           let current: { status: string } | null;
           try {
-            current = await stripe.paymentIntents.retrieve(invoice.stripe_payment_intent_id);
+            current = await stripe.paymentIntents.retrieve(storedId);
           } catch (err) {
             if (!(isObject(err) && err.code === 'resource_missing')) throw err;
             console.warn(`create-payment-intent: stored payment intent unknown to Stripe (invoice ${invoiceId}); creating a new one`);
             current = null;
           }
-          if (current && IN_PROGRESS.has(current.status)) {
-            return fail(409, 'A payment for this invoice is already in progress');
-          }
+          if (current && IN_PROGRESS.has(current.status)) return fail(409, IN_PROGRESS_ERROR);
+          supersededStatus = current?.status ?? null;
         }
 
         const amount = Math.round(Number(invoice.total) * 100); // cents
@@ -192,13 +206,33 @@ export function registerStripeRoutes(
             : {}),
         });
 
-        // Unlike the function, a failure to store the intent id is fatal (500 via caught): the client
-        // must not get a secret for an intent the invoice does not know about.
-        await db.query('update invoices set stripe_payment_intent_id = $1, stripe_payment_status = $2 where id = $3', [
-          paymentIntent.id,
-          paymentIntent.status,
-          invoiceId,
-        ]);
+        // The checks above ran before two Stripe round-trips, so they are repeated in the UPDATE: the
+        // invoice must still be unpaid, not processing, and hold the intent read above. Otherwise a
+        // webhook (the stored intent paid in another tab) or a concurrent create got there first, and
+        // this intent is cancelled rather than handed out.
+        // Unlike the function, a failure to store the intent id is fatal: the client must not get a
+        // secret for an intent the invoice does not know about.
+        let stored: number;
+        try {
+          const { rows } = await db.query(
+            `update invoices set stripe_payment_intent_id = $1, stripe_payment_status = $2
+             where id = $3 and payment_status not in ('paid', 'processing')
+               and stripe_payment_intent_id is not distinct from $4
+             returning id`,
+            [paymentIntent.id, paymentIntent.status, invoiceId, storedId],
+          );
+          stored = rows.length;
+        } catch (err) {
+          console.error(`create-payment-intent: could not store payment intent (invoice ${invoiceId}):`, errorMessage(err));
+          return fail(500, 'Could not save the payment. Please try again.');
+        }
+        if (stored === 0) {
+          await cancelQuietly(stripe, paymentIntent.id, invoiceId);
+          return fail(409, IN_PROGRESS_ERROR);
+        }
+        if (storedId && supersededStatus && CANCELABLE.has(supersededStatus)) {
+          await cancelQuietly(stripe, storedId, invoiceId);
+        }
 
         return { status: 200, json: { clientSecret: paymentIntent.client_secret, paymentIntentId: paymentIntent.id } };
       });

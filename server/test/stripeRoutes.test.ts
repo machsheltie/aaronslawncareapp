@@ -42,6 +42,10 @@ function fakeStripe() {
     existingEmail: null as string | null,
     piTypes: ['card'],
     piStatus: 'requires_payment_method',
+    // Runs inside paymentIntents.create before it returns: simulates another request or a webhook
+    // changing the invoice while the intent is being created.
+    onCreate: null as null | (() => Promise<void>),
+    cancelError: null as unknown,
   };
   const rec = (method: string, ...args: unknown[]) => {
     calls.push({ method, args });
@@ -52,12 +56,18 @@ function fakeStripe() {
     paymentIntents: {
       async create(params) {
         rec('paymentIntents.create', params);
+        if (state.onCreate) await state.onCreate();
         return { id: 'pi_test_1', status: 'requires_payment_method', client_secret: 'pi_test_1_secret_xyz' };
       },
       async retrieve(id) {
         rec('paymentIntents.retrieve', id);
         if (state.retrieveError) throw state.retrieveError;
         return { status: state.piStatus, payment_method_types: state.piTypes };
+      },
+      async cancel(id) {
+        rec('paymentIntents.cancel', id);
+        if (state.cancelError) throw state.cancelError;
+        return {};
       },
     },
     customers: {
@@ -314,6 +324,7 @@ test('create-payment-intent checks a stored intent: 409 while it is in progress,
   }
   assert.deepEqual(fake.find('paymentIntents.retrieve').map((c) => c.args[0]), ['pi_stored', 'pi_stored', 'pi_stored']);
   assert.equal(fake.find('paymentIntents.create').length, 0);
+  assert.equal(fake.find('paymentIntents.cancel').length, 0);
 
   for (const status of ['requires_payment_method', 'requires_confirmation', 'canceled']) {
     const invoice = await insertInvoice(db, customer);
@@ -325,6 +336,96 @@ test('create-payment-intent checks a stored intent: 409 while it is in progress,
     assert.equal((await invoiceRow(db, invoice)).stripe_payment_intent_id, 'pi_test_1', status);
   }
   assert.equal(fake.find('paymentIntents.create').length, 3);
+  // The superseded intent is cancelled when it still can be; a canceled one is left alone.
+  assert.deepEqual(fake.find('paymentIntents.cancel').map((c) => c.args[0]), ['pi_stored', 'pi_stored']);
+});
+
+test('create-payment-intent cancels a superseded stored intent after storing the new one; a failed cancel is logged by id only', async () => {
+  const { db, fake, payIntent } = await setup();
+  const customer = await insertCustomer(db);
+  const invoice = await insertInvoice(db, customer);
+  await db.query(`update invoices set stripe_payment_intent_id = 'pi_old' where id = $1`, [invoice]);
+  fake.state.piStatus = 'requires_payment_method';
+  const res = await payIntent({ invoiceId: invoice });
+  assert.deepEqual(res, { status: 200, json: { clientSecret: 'pi_test_1_secret_xyz', paymentIntentId: 'pi_test_1' } });
+  assert.deepEqual(fake.find('paymentIntents.cancel').map((c) => c.args[0]), ['pi_old']);
+  assert.equal((await invoiceRow(db, invoice)).stripe_payment_intent_id, 'pi_test_1');
+  assert.deepEqual(
+    fake.calls.map((c) => c.method),
+    ['paymentIntents.retrieve', 'paymentIntents.create', 'paymentIntents.cancel'],
+  );
+
+  // requires_capture is cancelable too; a failed cancel still answers 200 and logs ids only.
+  const second = await insertInvoice(db, customer);
+  await db.query(`update invoices set stripe_payment_intent_id = 'pi_held' where id = $1`, [second]);
+  fake.state.piStatus = 'requires_capture';
+  fake.state.cancelError = new Error('secret-bearing stripe message sk_test_x');
+  const warned = mock.method(console, 'warn', () => {});
+  const ok = await payIntent({ invoiceId: second });
+  warned.mock.restore();
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.clientSecret, 'pi_test_1_secret_xyz');
+  assert.equal((await invoiceRow(db, second)).stripe_payment_intent_id, 'pi_test_1');
+  assert.deepEqual(fake.find('paymentIntents.cancel').map((c) => c.args[0]), ['pi_old', 'pi_held']);
+  assert.equal(warned.mock.callCount(), 1);
+  const line = JSON.stringify(warned.mock.calls[0].arguments);
+  assert.ok(line.includes('pi_held') && line.includes(second), line);
+  assert.ok(!line.includes('secret-bearing') && !line.includes('sk_test'), line);
+});
+
+test('create-payment-intent: the invoice paid or re-pointed while the intent was created is 409, and the new intent is cancelled', async () => {
+  const { db, fake, payIntent } = await setup();
+  const customer = await insertCustomer(db);
+
+  // Stored intent A is requires_confirmation; the customer confirms it in another tab and A's
+  // succeeded webhook marks the invoice paid while this request is creating intent B.
+  const paid = await insertInvoice(db, customer);
+  await db.query(`update invoices set stripe_payment_intent_id = 'pi_a' where id = $1`, [paid]);
+  fake.state.piStatus = 'requires_confirmation';
+  fake.state.onCreate = async () => {
+    await db.query(
+      `update invoices set payment_status = 'paid', stripe_payment_status = 'succeeded', paid_at = now() where id = $1`,
+      [paid],
+    );
+  };
+  const res = await payIntent({ invoiceId: paid });
+  assert.deepEqual(res, { status: 409, json: { error: 'A payment for this invoice is already in progress' } });
+  assert.deepEqual(fake.find('paymentIntents.cancel').map((c) => c.args[0]), ['pi_test_1']);
+  const paidRow = await invoiceRow(db, paid);
+  assert.equal(paidRow.payment_status, 'paid');
+  assert.equal(paidRow.stripe_payment_intent_id, 'pi_a');
+  assert.equal(paidRow.stripe_payment_status, 'succeeded');
+
+  // A concurrent create stored its own intent first: this one loses, even with no intent read.
+  const raced = await insertInvoice(db, customer);
+  fake.state.onCreate = async () => {
+    await db.query(
+      `update invoices set stripe_payment_intent_id = 'pi_concurrent', stripe_payment_status = 'requires_payment_method' where id = $1`,
+      [raced],
+    );
+  };
+  fake.state.cancelError = new Error('cancel failed sk_test_x');
+  const warned = mock.method(console, 'warn', () => {});
+  const lost = await payIntent({ invoiceId: raced });
+  warned.mock.restore();
+  assert.deepEqual(lost, { status: 409, json: { error: 'A payment for this invoice is already in progress' } });
+  assert.deepEqual(fake.find('paymentIntents.cancel').map((c) => c.args[0]), ['pi_test_1', 'pi_test_1']);
+  assert.equal((await invoiceRow(db, raced)).stripe_payment_intent_id, 'pi_concurrent');
+  assert.equal(warned.mock.callCount(), 1);
+  const line = JSON.stringify(warned.mock.calls[0].arguments);
+  assert.ok(line.includes('pi_test_1') && line.includes(raced), line);
+  assert.ok(!line.includes('sk_test') && !line.includes('_secret_'), line);
+
+  // The same race into processing (an ACH debit started on another intent) is also refused.
+  const processing = await insertInvoice(db, customer);
+  fake.state.cancelError = null;
+  fake.state.onCreate = async () => {
+    await db.query(`update invoices set payment_status = 'processing' where id = $1`, [processing]);
+  };
+  const refused = await payIntent({ invoiceId: processing });
+  assert.equal(refused.status, 409);
+  assert.equal(refused.json.clientSecret, undefined);
+  assert.equal((await invoiceRow(db, processing)).stripe_payment_intent_id, null);
 });
 
 test('create-payment-intent: a stored intent Stripe does not know is replaced; other retrieve errors are 500', async () => {
@@ -344,6 +445,7 @@ test('create-payment-intent: a stored intent Stripe does not know is replaced; o
   assert.equal(warned.mock.callCount(), 1);
   assert.deepEqual(fake.find('paymentIntents.retrieve').map((c) => c.args[0]), ['pi_other_mode']);
   assert.equal((await invoiceRow(db, stale)).stripe_payment_intent_id, 'pi_test_1');
+  assert.equal(fake.find('paymentIntents.cancel').length, 0); // nothing to cancel for an unknown id
 
   const blocked = await insertInvoice(db, customer);
   await db.query(`update invoices set stripe_payment_intent_id = 'pi_stored' where id = $1`, [blocked]);
@@ -364,9 +466,12 @@ test('create-payment-intent fails 500 without a client secret when the intent id
   const logged = mock.method(console, 'error', () => {});
   const res = await payIntent({ invoiceId: invoice });
   logged.mock.restore();
-  assert.deepEqual(res, { status: 500, json: { error: 'connection terminated unexpectedly' } });
+  // The DB error stays server-side; the client gets a generic message.
+  assert.deepEqual(res, { status: 500, json: { error: 'Could not save the payment. Please try again.' } });
   assert.equal(fake.find('paymentIntents.create').length, 1);
-  assert.ok(!JSON.stringify(logged.mock.calls.map((c) => c.arguments)).includes('_secret_'));
+  const logs = JSON.stringify(logged.mock.calls.map((c) => c.arguments));
+  assert.ok(logs.includes('connection terminated unexpectedly'), logs);
+  assert.ok(!logs.includes('_secret_'));
 });
 
 // ---------- send-invoice ----------
