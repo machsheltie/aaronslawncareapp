@@ -1,0 +1,96 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { api } from '@/lib/api'
+import { getSession, signIn, signOut, onAuthStateChange } from '@/lib/auth'
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' }
+  })
+}
+
+describe('auth client', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('signIn maps 401 to "Invalid login credentials" and does not notify', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(401, { error: { code: 'INVALID_LOGIN', message: 'x' } }))
+    const cb = vi.fn()
+    const off = onAuthStateChange(cb)
+    const { error } = await signIn('a@b.com', 'bad')
+    off()
+    expect(error?.message).toBe('Invalid login credentials')
+    expect(cb).not.toHaveBeenCalled()
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/auth/login')
+    expect(JSON.parse(init.body)).toEqual({ email: 'a@b.com', password: 'bad' })
+  })
+
+  it('signIn maps 429 to the too-many-attempts message', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(429, { error: { code: 'TOO_MANY_ATTEMPTS', message: 'x' } }))
+    const { error } = await signIn('a@b.com', 'bad')
+    expect(error?.message).toBe('Too many failed attempts. Try again in 15 minutes.')
+  })
+
+  it('signIn passes network failures through as-is', async () => {
+    const boom = new TypeError('Failed to fetch')
+    fetchMock.mockRejectedValue(boom)
+    const { error } = await signIn('a@b.com', 'pw')
+    expect(error).toBe(boom)
+  })
+
+  it('signIn on 200 notifies listeners with the user', async () => {
+    const user = { id: 'u1', email: 'a@b.com' }
+    fetchMock.mockResolvedValue(jsonResponse(200, { user }))
+    const cb = vi.fn()
+    const off = onAuthStateChange(cb)
+    const { error } = await signIn('a@b.com', 'pw')
+    off()
+    expect(error).toBeNull()
+    expect(cb).toHaveBeenCalledWith(user)
+  })
+
+  it('getSession returns the user, or null on 401', async () => {
+    const user = { id: 'u1', email: 'a@b.com' }
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { user }))
+    expect(await getSession()).toEqual(user)
+    fetchMock.mockResolvedValueOnce(jsonResponse(401, { error: { code: 'UNAUTHENTICATED', message: 'no' } }))
+    expect(await getSession()).toBeNull()
+  })
+
+  it('a 401 from a data query notifies listeners with null (expired session)', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(401, { error: { code: 'UNAUTHENTICATED', message: 'no' } }))
+    const cb = vi.fn()
+    const off = onAuthStateChange(cb)
+    await api.from('jobs').select()
+    off()
+    expect(cb).toHaveBeenCalledWith(null)
+  })
+
+  it('signOut posts logout and notifies listeners with null', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { ok: true }))
+    const cb = vi.fn()
+    const off = onAuthStateChange(cb)
+    await signOut()
+    off()
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/auth/logout')
+    expect(fetchMock.mock.calls[0][1].method).toBe('POST')
+    expect(cb).toHaveBeenCalledWith(null)
+  })
+
+  it('unsubscribe stops notifications', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { ok: true }))
+    const cb = vi.fn()
+    onAuthStateChange(cb)()
+    await signOut()
+    expect(cb).not.toHaveBeenCalled()
+  })
+})

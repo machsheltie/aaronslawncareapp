@@ -39,7 +39,13 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
     headers: Object.fromEntries(headers.entries())
   })
   if (res.status === 401 && path.startsWith('/api/') && path !== '/api/auth/login') {
-    unauthListeners.forEach((cb) => cb())
+    unauthListeners.forEach((cb) => {
+      try {
+        cb()
+      } catch {
+        // a faulty listener must not break the request or other listeners
+      }
+    })
   }
   return res
 }

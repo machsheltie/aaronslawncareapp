@@ -192,6 +192,23 @@ describe('api query client', () => {
     expect(cb).toHaveBeenCalledTimes(1)
   })
 
+  it('a throwing listener does not stop later listeners or replace the 401 error', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(401, { error: { code: 'UNAUTHENTICATED', message: 'no' } }))
+    const bad = vi.fn(() => {
+      throw new Error('listener boom')
+    })
+    const good = vi.fn()
+    const offBad = onUnauthenticated(bad)
+    const offGood = onUnauthenticated(good)
+    const res = await api.from('jobs').select()
+    offBad()
+    offGood()
+    expect(bad).toHaveBeenCalledTimes(1)
+    expect(good).toHaveBeenCalledTimes(1)
+    expect(res.error).toBeInstanceOf(ApiError)
+    expect((res.error as ApiError).status).toBe(401)
+  })
+
   it('awaiting the same builder twice posts twice', async () => {
     fetchMock.mockImplementation(async () => jsonResponse(200, { data: [] }))
     const b = api.from('jobs').select()
