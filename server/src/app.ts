@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
 import type { Db } from './db.ts';
 import type { Config } from './config.ts';
@@ -6,6 +7,10 @@ import { readJson, readRaw } from './http/body.ts';
 import { parseCookies } from './http/cookies.ts';
 
 const BODY_LIMIT = 1_000_000;
+// Longest textual IPv6 address (an IPv4-mapped one).
+const MAX_IP_LENGTH = 45;
+
+const isIpLiteral = (s: string): boolean => s.length <= MAX_IP_LENGTH && isIP(s) !== 0;
 
 export function createApp(deps: {
   db: Db;
@@ -32,8 +37,10 @@ export function createApp(deps: {
     // Netlify's /api/* proxy puts only its own egress and Railway's edge in X-Forwarded-For;
     // the visitor's address arrives in x-nf-client-connection-ip. Like X-Forwarded-For, a
     // direct caller can forge it; the per-email login limit holds either way.
+    // Whatever the source, only an IPv4/IPv6 literal of at most 45 characters is kept (it is stored
+    // per login attempt); anything else falls through to the next source, and finally the socket.
     const nf = req.headers['x-nf-client-connection-ip'];
-    if (typeof nf === 'string' && nf.trim()) return nf.trim();
+    if (typeof nf === 'string' && isIpLiteral(nf.trim())) return nf.trim();
     const xff = req.headers['x-forwarded-for'];
     const entries = (Array.isArray(xff) ? xff.join(',') : (xff ?? ''))
       .split(',')
@@ -41,7 +48,9 @@ export function createApp(deps: {
       .filter(Boolean);
     const hops = deps.config.trustedProxyHops;
     const picked = entries.length >= hops ? entries[entries.length - hops] : entries[0];
-    return picked || req.socket.remoteAddress || '';
+    if (picked && isIpLiteral(picked)) return picked;
+    const socketIp = req.socket.remoteAddress ?? '';
+    return isIpLiteral(socketIp) ? socketIp : '';
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

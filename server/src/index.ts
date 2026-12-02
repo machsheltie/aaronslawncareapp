@@ -6,6 +6,7 @@ import { runMigrations } from './migrate.ts';
 import { createApp } from './app.ts';
 import { getSessionUser } from './auth/sessions.ts';
 import { registerAuthRoutes } from './auth/routes.ts';
+import { loadTrustedDeviceSecret } from './auth/trustedDevice.ts';
 import { QUERYABLE_TABLES, loadSchema } from './query/schema.ts';
 import { registerQueryRoutes } from './query/routes.ts';
 import { registerStorageRoutes } from './storage/routes.ts';
@@ -13,7 +14,9 @@ import { registerStripeRoutes } from './stripe/routes.ts';
 import { createShutdown } from './shutdown.ts';
 
 const config = loadConfig(process.env);
+const trustedDeviceSecret = loadTrustedDeviceSecret(process.env);
 console.log(featureSummary(config));
+console.log(`trusted devices: ${trustedDeviceSecret ? 'on' : 'off'}`);
 const db = createPgDb(config.databaseUrl);
 await runMigrations(db, new URL('../migrations/', import.meta.url));
 const schema = await loadSchema(db, QUERYABLE_TABLES);
@@ -30,7 +33,7 @@ const app = createApp({
   config,
   resolveUser: (token) => getSessionUser(db, token, new Date()),
   routes: (r) => {
-    registerAuthRoutes(r, { db, config });
+    registerAuthRoutes(r, { db, config, trustedDeviceSecret });
     registerQueryRoutes(r, { db, schema });
     registerStorageRoutes(r, { db, config });
     registerStripeRoutes(r, { db, config, stripe, publicOrigin: config.appOrigin });

@@ -130,6 +130,20 @@ test("behind the Netlify proxy the client IP comes from x-nf-client-connection-i
   assert.equal(await ipOf(base, '6.6.6.6, 1.2.3.4'), '1.2.3.4');
 });
 
+test('a non-IP client address header is ignored, never stored as the client IP', async () => {
+  const base = await start(1);
+  const junk = 'x'.repeat(15_000);
+  const res = await fetch(base + '/api/echo', {
+    method: 'POST',
+    headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-nf-client-connection-ip': junk, 'x-forwarded-for': 'not-an-ip' },
+    body: '{}',
+  });
+  const ip = ((await res.json()) as any).ip as string;
+  assert.ok(ip.length <= 45);
+  assert.match(ip, /127\.0\.0\.1$/);
+  // an invalid Netlify header does not hide a valid X-Forwarded-For
+  assert.equal(await ipOf(base, '6.6.6.6, 1.2.3.4'), '1.2.3.4');
+});
 test('oversized body is 413', async () => {
   const base = await start();
   const res = await post(base, '/api/echo', 'x'.repeat(1_000_001), ORIGIN);
