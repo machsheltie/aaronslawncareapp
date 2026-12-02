@@ -39,7 +39,7 @@ export function useReportStats(dateRange?: { from: string; to: string }) {
       const { count: activeCustomers } = await api
         .from('customers')
         .select('*', { count: 'exact', head: true })
-        .is('deleted_at', null)
+        .is('archived_at', null)
 
       // Calculate revenue
       const totalRevenue = invoices

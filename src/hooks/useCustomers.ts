@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api, type OrFilter } from '@/lib/api'
+import { archiveValues, unarchiveValues } from '@/lib/customerArchive'
 import type { Database } from '@/types/supabase'
 
 /** ilike filters over name, phone and address; `\`, `%` and `_` are escaped so they match literally. */
@@ -12,24 +13,26 @@ type Customer = Database['public']['Tables']['customers']['Row']
 type CustomerInsert = Database['public']['Tables']['customers']['Insert']
 type CustomerUpdate = Database['public']['Tables']['customers']['Update']
 
-export function useCustomers(search?: string) {
+/** Active customers, or (archived = true) only archived ones. Archived customers are hidden by default. */
+export async function fetchCustomers(search?: string, archived = false): Promise<Customer[]> {
+  let query = api.from('customers').select('*')
+  query = archived ? query.not('archived_at', 'is', null) : query.is('archived_at', null)
+  query = query.order('name')
+
+  if (search) {
+    query = query.or(customerSearchFilters(search))
+  }
+
+  const { data, error } = await query
+  if (error) throw error
+  return data as Customer[]
+}
+
+export function useCustomers(search?: string, opts?: { archived?: boolean }) {
+  const archived = opts?.archived ?? false
   return useQuery({
-    queryKey: ['customers', search],
-    queryFn: async () => {
-      let query = api
-        .from('customers')
-        .select('*')
-        .is('deleted_at', null)
-        .order('name')
-
-      if (search) {
-        query = query.or(customerSearchFilters(search))
-      }
-
-      const { data, error } = await query
-      if (error) throw error
-      return data as Customer[]
-    },
+    queryKey: ['customers', 'list', { search, archived }],
+    queryFn: () => fetchCustomers(search, archived),
   })
 }
 
@@ -90,20 +93,36 @@ export function useUpdateCustomer() {
   })
 }
 
-export function useDeleteCustomer() {
-  const queryClient = useQueryClient()
+/**
+ * Archive a customer. The server pauses their recurring schedules and cancels their upcoming
+ * scheduled visits in the same step; invoices, past jobs and photos are kept.
+ */
+export async function archiveCustomer(id: string): Promise<void> {
+  const { error } = await api.from('customers').update(archiveValues()).eq('id', id)
+  if (error) throw error
+}
 
-  return useMutation({
-    mutationFn: async (id: string) => {
-      // Soft delete
-      const { error } = await api
-        .from('customers')
-        .update({ deleted_at: new Date().toISOString(), is_active: false })
-        .eq('id', id)
-      if (error) throw error
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['customers'] })
-    },
-  })
+export async function unarchiveCustomer(id: string): Promise<void> {
+  const { error } = await api.from('customers').update(unarchiveValues()).eq('id', id)
+  if (error) throw error
+}
+
+function useInvalidateAfterArchive() {
+  const queryClient = useQueryClient()
+  return () => {
+    queryClient.invalidateQueries({ queryKey: ['customers'] })
+    // archiving pauses schedules and cancels visits
+    queryClient.invalidateQueries({ queryKey: ['recurring_schedules'] })
+    queryClient.invalidateQueries({ queryKey: ['jobs'] })
+  }
+}
+
+export function useArchiveCustomer() {
+  const invalidate = useInvalidateAfterArchive()
+  return useMutation({ mutationFn: archiveCustomer, onSuccess: invalidate })
+}
+
+export function useUnarchiveCustomer() {
+  const invalidate = useInvalidateAfterArchive()
+  return useMutation({ mutationFn: unarchiveCustomer, onSuccess: invalidate })
 }

@@ -1,15 +1,24 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { useCustomers, useDeleteCustomer } from '@/hooks/useCustomers'
+import { useCustomers, useArchiveCustomer, useUnarchiveCustomer } from '@/hooks/useCustomers'
+import { archiveConfirmText, unarchiveConfirmText } from '@/lib/customerArchive'
 
 export default function Customers() {
   const [search, setSearch] = useState('')
-  const { data: customers, isLoading, error } = useCustomers(search)
-  const deleteCustomer = useDeleteCustomer()
+  const [showArchived, setShowArchived] = useState(false)
+  const { data: customers, isLoading, error } = useCustomers(search, { archived: showArchived })
+  const archiveCustomer = useArchiveCustomer()
+  const unarchiveCustomer = useUnarchiveCustomer()
 
-  const handleDelete = (id: string, name: string) => {
-    if (confirm(`Delete customer "${name}"? This can be undone.`)) {
-      deleteCustomer.mutate(id)
+  const handleArchive = (id: string, name: string) => {
+    if (confirm(archiveConfirmText(name))) {
+      archiveCustomer.mutate(id)
+    }
+  }
+
+  const handleUnarchive = (id: string, name: string) => {
+    if (confirm(unarchiveConfirmText(name))) {
+      unarchiveCustomer.mutate(id)
     }
   }
 
@@ -37,6 +46,21 @@ export default function Customers() {
         />
       </div>
 
+      <label className="mb-4 flex items-center gap-2 text-sm text-gray-600">
+        <input
+          type="checkbox"
+          checked={showArchived}
+          onChange={(e) => setShowArchived(e.target.checked)}
+        />
+        Show archived customers
+      </label>
+
+      {(archiveCustomer.error || unarchiveCustomer.error) && (
+        <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded mb-4">
+          {(archiveCustomer.error ?? unarchiveCustomer.error)?.message}
+        </div>
+      )}
+
       {/* Loading */}
       {isLoading && (
         <div className="flex justify-center py-12">
@@ -54,7 +78,11 @@ export default function Customers() {
       {/* Customer List */}
       {customers && customers.length === 0 && (
         <div className="text-center py-12 text-gray-500">
-          {search ? 'No customers match your search.' : 'No customers yet. Add your first one!'}
+          {search
+            ? 'No customers match your search.'
+            : showArchived
+              ? 'No archived customers.'
+              : 'No customers yet. Add your first one!'}
         </div>
       )}
 
@@ -83,12 +111,21 @@ export default function Customers() {
                   >
                     Edit
                   </Link>
-                  <button
-                    onClick={() => handleDelete(customer.id, customer.name)}
-                    className="text-sm text-red-500 hover:text-red-700 px-2 py-1"
-                  >
-                    Delete
-                  </button>
+                  {showArchived ? (
+                    <button
+                      onClick={() => handleUnarchive(customer.id, customer.name)}
+                      className="text-sm text-brand-green hover:text-brand-accent px-2 py-1"
+                    >
+                      Unarchive
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => handleArchive(customer.id, customer.name)}
+                      className="text-sm text-red-500 hover:text-red-700 px-2 py-1"
+                    >
+                      Archive
+                    </button>
+                  )}
                 </div>
               </div>
 

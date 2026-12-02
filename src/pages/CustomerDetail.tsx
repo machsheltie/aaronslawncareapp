@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
-import { useCustomer, useDeleteCustomer } from '@/hooks/useCustomers'
+import { useCustomer, useArchiveCustomer, useUnarchiveCustomer } from '@/hooks/useCustomers'
+import { archiveConfirmText, unarchiveConfirmText } from '@/lib/customerArchive'
 import { useCustomerPhotos, useUploadCustomerPhoto, useUpdatePhotoNotes, useDeleteCustomerPhoto, getPhotoUrl, PHOTO_TYPES } from '@/hooks/usePhotos'
 import { photoView, readyUrl, markLoadFailed, resolvePhotoUrls, photoProblemText, type PhotoUrls } from '@/lib/photoUrls'
 import type { PhotoType } from '@/hooks/usePhotos'
@@ -15,14 +16,21 @@ export default function CustomerDetail() {
   const { id } = useParams()
   const navigate = useNavigate()
   const { data: customer, isLoading, error } = useCustomer(id)
-  const deleteCustomer = useDeleteCustomer()
+  const archiveCustomer = useArchiveCustomer()
+  const unarchiveCustomer = useUnarchiveCustomer()
   const [activeTab, setActiveTab] = useState<'info' | 'history' | 'comms' | 'docs' | 'photos'>('info')
 
-  const handleDelete = () => {
-    if (customer && confirm(`Delete customer "${customer.name}"?`)) {
-      deleteCustomer.mutate(customer.id, {
+  const handleArchive = () => {
+    if (customer && confirm(archiveConfirmText(customer.name))) {
+      archiveCustomer.mutate(customer.id, {
         onSuccess: () => navigate('/customers'),
       })
+    }
+  }
+
+  const handleUnarchive = () => {
+    if (customer && confirm(unarchiveConfirmText(customer.name))) {
+      unarchiveCustomer.mutate(customer.id)
     }
   }
 
@@ -60,14 +68,35 @@ export default function CustomerDetail() {
           >
             Edit
           </Link>
-          <button
-            onClick={handleDelete}
-            className="border border-red-300 text-red-600 px-4 py-2 rounded-md text-sm font-medium hover:bg-red-50 transition-colors"
-          >
-            Delete
-          </button>
+          {customer.archived_at ? (
+            <button
+              onClick={handleUnarchive}
+              className="border border-brand-green text-brand-green px-4 py-2 rounded-md text-sm font-medium hover:bg-green-50 transition-colors"
+            >
+              Unarchive
+            </button>
+          ) : (
+            <button
+              onClick={handleArchive}
+              className="border border-red-300 text-red-600 px-4 py-2 rounded-md text-sm font-medium hover:bg-red-50 transition-colors"
+            >
+              Archive
+            </button>
+          )}
         </div>
       </div>
+
+      {customer.archived_at && (
+        <div className="bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded mb-4 text-sm">
+          This customer is archived. They are hidden from the customer list; their invoices and history are kept.
+        </div>
+      )}
+
+      {(archiveCustomer.error || unarchiveCustomer.error) && (
+        <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded mb-4 text-sm">
+          {(archiveCustomer.error ?? unarchiveCustomer.error)?.message}
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex border-b border-gray-200 mb-6 overflow-x-auto">
