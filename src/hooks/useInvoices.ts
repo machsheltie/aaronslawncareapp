@@ -119,33 +119,34 @@ export function useCreateInvoice() {
   })
 }
 
-export function useUpdateInvoiceStatus() {
+// Calls an invoice route on the server; a non-2xx throws an Error carrying the server's message
+// (never the raw body), or `fallback` when there is none.
+async function invokeInvoiceRoute(name: string, body: unknown, fallback: string): Promise<unknown> {
+  const { data, error } = await api.functions.invoke(name, { body })
+  if (error) {
+    const ctx = (error as { context?: Response }).context
+    const raw = ctx && typeof ctx.text === 'function' ? await ctx.text().catch(() => '') : ''
+    throw new Error(invoiceErrorMessage(raw, fallback))
+  }
+  return data
+}
+
+export type ManualPaymentMethod = 'cash' | 'check' | 'ach' | 'credit_card'
+
+export const RECORD_PAYMENT_FALLBACK = 'Could not record the payment. Please try again.'
+export const DELETE_INVOICE_FALLBACK = 'Could not delete the invoice. Please try again.'
+
+/**
+ * Records a payment taken outside the app's card form (cash, check, or a card or bank payment
+ * taken elsewhere). The server voids the Stripe invoice texted to the customer first, so it
+ * cannot be paid twice; if Stripe refuses, nothing changes and this throws the server's message.
+ */
+export function useRecordPayment() {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: async ({ id, status, paymentMethod }: {
-      id: string
-      status: string
-      paymentMethod?: string
-    }) => {
-      const updates: Record<string, unknown> = { payment_status: status }
-      if (paymentMethod) updates.payment_method = paymentMethod
-      if (status === 'paid') {
-        updates.paid_at = new Date().toISOString()
-        // Get the invoice total to set amount_paid
-        const { data: invoice } = await api
-          .from('invoices')
-          .select('total')
-          .eq('id', id)
-          .single()
-        if (invoice) updates.amount_paid = invoice.total
-      }
-
-      const { error } = await api
-        .from('invoices')
-        .update(updates)
-        .eq('id', id)
-      if (error) throw error
+    mutationFn: async ({ id, paymentMethod }: { id: string; paymentMethod: ManualPaymentMethod }) => {
+      await invokeInvoiceRoute('record-payment', { invoiceId: id, paymentMethod }, RECORD_PAYMENT_FALLBACK)
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['invoices'] })
@@ -202,16 +203,13 @@ export function useCreateStripeInvoice() {
   })
 }
 
+/** Deletes (soft) an invoice. The server voids its texted Stripe invoice first; if Stripe refuses, nothing changes. */
 export function useDeleteInvoice() {
   const queryClient = useQueryClient()
 
   return useMutation({
     mutationFn: async (id: string) => {
-      const { error } = await api
-        .from('invoices')
-        .update({ deleted_at: new Date().toISOString() })
-        .eq('id', id)
-      if (error) throw error
+      await invokeInvoiceRoute('delete-invoice', { invoiceId: id }, DELETE_INVOICE_FALLBACK)
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['invoices'] })

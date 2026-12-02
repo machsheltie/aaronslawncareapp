@@ -225,7 +225,9 @@ const MAX_UPLOAD_BYTES = 6_000_000
 
 const FUNCTION_ROUTES: Record<string, string> = {
   'create-payment-intent': '/api/stripe/create-payment-intent',
-  'send-invoice-sms': '/api/stripe/send-invoice'
+  'send-invoice-sms': '/api/stripe/send-invoice',
+  'record-payment': '/api/stripe/record-payment',
+  'delete-invoice': '/api/stripe/delete-invoice'
 }
 
 function asError(e: unknown): Error {

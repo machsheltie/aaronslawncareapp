@@ -3,7 +3,7 @@ import { useUploadPhoto } from '@/hooks/usePhotos'
 import {
   useCreateInvoice,
   useCreateStripeInvoice,
-  useUpdateInvoiceStatus,
+  useRecordPayment,
   type InvoiceWithCustomer,
 } from '@/hooks/useInvoices'
 import { getServiceLabels } from '@/hooks/useJobs'
@@ -42,7 +42,7 @@ export default function PaymentMethodModal({
   const uploadPhoto = useUploadPhoto()
   const createStripeInvoice = useCreateStripeInvoice()
   const createInvoice = useCreateInvoice()
-  const updateStatus = useUpdateInvoiceStatus()
+  const recordPayment = useRecordPayment()
 
   if (!isOpen) return null
 
@@ -156,11 +156,7 @@ export default function PaymentMethodModal({
         subtotal: amount,
         notes,
       })
-      await updateStatus.mutateAsync({
-        id: invoice.id,
-        status: 'paid',
-        paymentMethod: method,
-      })
+      await recordPayment.mutateAsync({ id: invoice.id, paymentMethod: method })
       flashSuccessThenClose(() => {
         onComplete()
         onClose()

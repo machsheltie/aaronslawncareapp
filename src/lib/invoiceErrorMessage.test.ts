@@ -28,4 +28,9 @@ describe('invoiceErrorMessage', () => {
       expect(invoiceErrorMessage(body)).toBe(INVOICE_ERROR_FALLBACK)
     }
   })
+
+  it('uses the caller-supplied fallback for unusable bodies and still prefers the server message (alc-a3h)', () => {
+    expect(invoiceErrorMessage('<html>502</html>', 'Could not record the payment.')).toBe('Could not record the payment.')
+    expect(invoiceErrorMessage('{"error":"Stripe said no"}', 'Could not record the payment.')).toBe('Stripe said no')
+  })
 })

@@ -320,6 +320,8 @@ export type Database = {
           job_id: string | null
           notes: string | null
           paid_at: string | null
+          payment_conflict: string | null
+          payment_conflict_note: string | null
           payment_method: string | null
           payment_status: string
           stripe_invoice_id: string | null
@@ -343,6 +345,8 @@ export type Database = {
           job_id?: string | null
           notes?: string | null
           paid_at?: string | null
+          payment_conflict?: string | null
+          payment_conflict_note?: string | null
           payment_method?: string | null
           payment_status?: string
           stripe_invoice_id?: string | null
@@ -366,6 +370,8 @@ export type Database = {
           job_id?: string | null
           notes?: string | null
           paid_at?: string | null
+          payment_conflict?: string | null
+          payment_conflict_note?: string | null
           payment_method?: string | null
           payment_status?: string
           stripe_invoice_id?: string | null

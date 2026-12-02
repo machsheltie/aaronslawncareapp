@@ -39,6 +39,8 @@ export type StripeLike = {
       options: { idempotencyKey: string },
     ): Promise<{ id?: string }>;
     finalizeInvoice(id: string): Promise<{ id?: string; hosted_invoice_url?: string | null }>;
+    retrieve(id: string): Promise<{ id?: string; status?: string | null }>;
+    voidInvoice(id: string): Promise<{ id?: string; status?: string | null }>;
   };
   invoiceItems: {
     create(params: { customer: string; invoice: string; amount: number; currency: string; description: string }): Promise<unknown>;
@@ -90,6 +92,42 @@ function getServiceLabels(serviceType: string): string {
     .join(', ');
 }
 
+/**
+ * What voidPayableStripeInvoice found and did:
+ *   voided:       it was open or uncollectible (the customer could still pay it) and is now void.
+ *   already_void: it was void before this call.
+ *   paid:         the customer already paid it in Stripe. Nothing was changed; the caller decides.
+ *   not_payable:  a draft (never sent, so not payable) or another status Stripe does not let a customer pay.
+ *   missing:      Stripe does not know the id (e.g. imported from another Stripe mode or account).
+ */
+export type StripeInvoiceVoidOutcome = 'voided' | 'already_void' | 'paid' | 'not_payable' | 'missing';
+
+// Statuses in which a customer can still pay a finalized Stripe invoice through its hosted link.
+const PAYABLE_STRIPE_INVOICE = new Set(['open', 'uncollectible']);
+
+/**
+ * Makes an app invoice's texted Stripe invoice unpayable before the app settles (cash, check) or
+ * deletes the invoice another way, so the customer cannot pay it a second time.
+ *
+ * Call it before changing the app row, and change the row only if it resolves. Any Stripe failure
+ * other than an unknown id throws, so the caller can refuse and change nothing. A `paid` outcome
+ * changes nothing in Stripe: the customer already paid, and the caller must not record a second payment.
+ */
+export async function voidPayableStripeInvoice(stripe: StripeLike, stripeInvoiceId: string): Promise<StripeInvoiceVoidOutcome> {
+  let status: string | null | undefined;
+  try {
+    ({ status } = await stripe.invoices.retrieve(stripeInvoiceId));
+  } catch (err) {
+    if (isObject(err) && err.code === 'resource_missing') return 'missing';
+    throw err;
+  }
+  if (status === 'paid') return 'paid';
+  if (status === 'void') return 'already_void';
+  if (!status || !PAYABLE_STRIPE_INVOICE.has(status)) return 'not_payable';
+  await stripe.invoices.voidInvoice(stripeInvoiceId);
+  return 'voided';
+}
+
 type JobData = {
   customer_id: string;
   job_id?: string;
@@ -106,7 +144,13 @@ type PaymentIntentObject = {
   metadata?: Metadata;
   payment_method_types?: string[];
 };
-type CheckoutSessionObject = { metadata?: Metadata | null; payment_status?: string; amount_total?: number | null };
+type CheckoutSessionObject = {
+  id?: string;
+  metadata?: Metadata | null;
+  payment_status?: string;
+  amount_total?: number | null;
+  payment_intent?: unknown;
+};
 type InvoiceObject = {
   id?: string;
   metadata?: Metadata | null;
@@ -500,14 +544,122 @@ export function registerStripeRoutes(
     { auth: true },
   );
 
+  // ---------- record-payment and delete-invoice (alc-a3h) ----------
+  // The app settles an invoice another way (cash, check, a card or bank payment taken outside the
+  // app) or deletes it only through these routes, so the Stripe invoice texted to the customer is
+  // voided first and cannot be paid a second time. If Stripe cannot void it, nothing changes.
+
+  const MANUAL_METHODS = new Set(['cash', 'check', 'ach', 'credit_card']);
+  const VOID_FAILED = 'Could not cancel the payment link texted for this invoice, so nothing was changed. Please try again.';
+
+  type ManagedInvoice = { payment_status: string; stripe_invoice_id: string | null; deleted_at: Date | null };
+
+  async function loadInvoice(invoiceId: string): Promise<ManagedInvoice | undefined> {
+    const { rows } = await db.query<ManagedInvoice>(
+      'select payment_status, stripe_invoice_id, deleted_at from invoices where id = $1',
+      [invoiceId],
+    );
+    return rows[0];
+  }
+
+  // Voids the invoice's texted Stripe invoice, if it has one. A Reply means stop and send it.
+  async function voidTextedInvoice(
+    label: string,
+    invoiceId: string,
+    stripeInvoiceId: string | null,
+  ): Promise<StripeInvoiceVoidOutcome | 'none' | Reply> {
+    if (!stripeInvoiceId) return 'none';
+    const stripe = requireStripe();
+    let outcome: StripeInvoiceVoidOutcome;
+    try {
+      outcome = await voidPayableStripeInvoice(stripe, stripeInvoiceId);
+    } catch (err) {
+      console.error(`${label}: could not void Stripe invoice ${stripeInvoiceId} (invoice ${invoiceId}):`, errorMessage(err));
+      return fail(502, VOID_FAILED);
+    }
+    if (outcome === 'missing') {
+      console.warn(`${label}: Stripe invoice ${stripeInvoiceId} unknown to Stripe (invoice ${invoiceId}); nothing to void`);
+    }
+    return outcome;
+  }
+
+  r.add(
+    'POST',
+    '/api/stripe/record-payment',
+    async (ctx) => {
+      const { invoiceId, paymentMethod } = isObject(ctx.body) ? ctx.body : {};
+      if (!invoiceId) return fail(400, 'invoiceId is required');
+      if (typeof paymentMethod !== 'string' || !MANUAL_METHODS.has(paymentMethod)) {
+        return fail(400, 'paymentMethod must be cash, check, ach or credit_card');
+      }
+      if (!isUuid(invoiceId)) return fail(404, 'Invoice not found');
+      const invoice = await loadInvoice(invoiceId);
+      if (!invoice || invoice.deleted_at) return fail(404, 'Invoice not found');
+      if (invoice.payment_status === 'paid') return fail(400, 'Invoice already paid');
+      if (invoice.payment_status === 'processing') return fail(409, 'A payment for this invoice is already processing');
+      if (invoice.payment_status === 'refunded') return fail(409, 'Invoice was refunded');
+
+      const voided = await voidTextedInvoice('record-payment', invoiceId, invoice.stripe_invoice_id);
+      if (typeof voided === 'object') return voided;
+      if (voided === 'paid') {
+        return fail(409, 'The customer already paid this invoice through the texted payment link. Nothing was recorded.');
+      }
+
+      // The state checked above is repeated in the UPDATE: a webhook may have settled the invoice
+      // while Stripe was being called, and its record wins.
+      const { rows } = await db.query(
+        `update invoices set payment_status = 'paid', payment_method = $2, paid_at = $3, amount_paid = total
+         where id = $1 and payment_status in ('unpaid', 'failed') and deleted_at is null
+         returning id`,
+        [invoiceId, paymentMethod, now().toISOString()],
+      );
+      if (rows.length === 0) {
+        return fail(409, 'This invoice changed while the payment was being recorded. Reload and check it.');
+      }
+      return { status: 200, json: { success: true, invoiceId, stripe_invoice: voided } };
+    },
+    { auth: true },
+  );
+
+  r.add(
+    'POST',
+    '/api/stripe/delete-invoice',
+    async (ctx) => {
+      const { invoiceId } = isObject(ctx.body) ? ctx.body : {};
+      if (!invoiceId) return fail(400, 'invoiceId is required');
+      if (!isUuid(invoiceId)) return fail(404, 'Invoice not found');
+      const invoice = await loadInvoice(invoiceId);
+      if (!invoice) return fail(404, 'Invoice not found');
+      // Already deleted: its link was voided then (or it predates this route; nothing to redo).
+      if (invoice.deleted_at) return { status: 200, json: { success: true, invoiceId, stripe_invoice: 'none' } };
+
+      const voided = await voidTextedInvoice('delete-invoice', invoiceId, invoice.stripe_invoice_id);
+      if (typeof voided === 'object') return voided;
+      // Paid in Stripe but not yet in the app: deleting would lose the payment record.
+      if (voided === 'paid' && invoice.payment_status !== 'paid') {
+        return fail(409, 'The customer already paid this invoice through the texted payment link, so it was not deleted.');
+      }
+
+      await db.query('update invoices set deleted_at = $2 where id = $1 and deleted_at is null', [
+        invoiceId,
+        now().toISOString(),
+      ]);
+      return { status: 200, json: { success: true, invoiceId, stripe_invoice: voided } };
+    },
+    { auth: true },
+  );
+
   // ---------- webhook ----------
 
   // Guard conditions are checked in the UPDATE itself, not read first. Resolves to rows updated.
   //   paymentIntentId: the invoice holds no intent yet or this one (an old or abandoned intent's
   //     events cannot change it).
-  //   notPaid: never touch a paid invoice (a late or reordered event cannot pull it back).
+  //   notPaid: never touch a settled (paid or refunded) invoice (a late or reordered event cannot
+  //     pull it back).
+  //   payable: only an unpaid, failed or processing invoice that is not deleted can be paid; a
+  //     payment for any other is a conflict (see recordConflict), never an overwrite.
   //   minTotalCents: the amount collected covers the invoice total.
-  type Guard = { paymentIntentId?: string | null; notPaid?: boolean; minTotalCents?: number };
+  type Guard = { paymentIntentId?: string | null; notPaid?: boolean; payable?: boolean; minTotalCents?: number };
   const markInvoice = async (id: string, set: Record<string, unknown>, guard?: Guard): Promise<number> => {
     const keys = Object.keys(set);
     const params: unknown[] = [id, ...keys.map((k) => set[k])];
@@ -516,7 +668,8 @@ export function registerStripeRoutes(
       params.push(guard.paymentIntentId);
       where += ` and (stripe_payment_intent_id is null or stripe_payment_intent_id = $${params.length})`;
     }
-    if (guard?.notPaid) where += ` and payment_status <> 'paid'`;
+    if (guard?.notPaid) where += ` and payment_status not in ('paid', 'refunded')`;
+    if (guard?.payable) where += ` and payment_status in ('unpaid', 'failed', 'processing') and deleted_at is null`;
     if (guard?.minTotalCents !== undefined) {
       params.push(guard.minTotalCents);
       where += ` and $${params.length} >= round(total * 100)`;
@@ -539,10 +692,104 @@ export function registerStripeRoutes(
     }
   }
 
-  // A succeeded intent marks an unpaid invoice paid and records its own intent id, even if a newer
+  // ---------- payment conflicts (alc-a3h) ----------
+  // A Stripe payment for an invoice that is already settled (paid another way, refunded, deleted)
+  // or that does not cover the total never overwrites the row. It is recorded in payment_conflict
+  // and payment_conflict_note instead, and the app shows it on the invoice page.
+
+  type PaymentRow = {
+    payment_status: string;
+    payment_method: string | null;
+    stripe_payment_status: string | null;
+    stripe_payment_intent_id: string | null;
+    deleted_at: Date | null;
+    total: number;
+  };
+  /** One Stripe payment, as a webhook event describes it. */
+  type StripePayment = {
+    ref: string; // its Stripe id: Stripe invoice, checkout session or payment intent
+    source: string; // how the note names it, e.g. "Stripe invoice in_123"
+    cents: number;
+    method: string; // credit_card or ach
+    paymentIntentId: string | null;
+  };
+  type Conflict = { kind: 'paid_twice' | 'underpaid'; note: string };
+
+  const METHOD_LABELS: Record<string, string> = { cash: 'cash', check: 'check', credit_card: 'card', ach: 'bank transfer' };
+  const dollars = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+
+  async function readPaymentRow(invoiceId: string): Promise<PaymentRow | undefined> {
+    const { rows } = await db.query<PaymentRow>(
+      `select payment_status, payment_method, stripe_payment_status, stripe_payment_intent_id, deleted_at, total
+       from invoices where id = $1`,
+      [invoiceId],
+    );
+    return rows[0];
+  }
+
+  // Why this payment could not settle the row: 'same' when the row already records this very Stripe
+  // payment (a re-delivered event), a conflict, or null when the row explains nothing.
+  function conflictFor(row: PaymentRow, p: StripePayment): Conflict | 'same' | null {
+    let reason: string | null = null;
+    if (row.deleted_at) reason = 'was deleted in the app';
+    else if (row.payment_status === 'refunded') reason = 'was already refunded';
+    else if (row.payment_status === 'paid') {
+      const sameStripePayment =
+        row.stripe_payment_status === 'succeeded' &&
+        (row.payment_method === 'credit_card' || row.payment_method === 'ach') &&
+        row.stripe_payment_intent_id === p.paymentIntentId;
+      if (sameStripePayment) return 'same';
+      reason = `was already paid by ${METHOD_LABELS[row.payment_method ?? ''] ?? 'another payment'}`;
+    }
+    const paid = `${p.source} paid ${dollars(p.cents)}`;
+    if (reason) {
+      return { kind: 'paid_twice', note: `${paid} by ${METHOD_LABELS[p.method] ?? 'card'}, but this invoice ${reason}. Refund needed.` };
+    }
+    const totalCents = Math.round(Number(row.total) * 100);
+    if (p.cents < totalCents) {
+      return { kind: 'underpaid', note: `${paid}, less than the ${dollars(totalCents)} total. Not marked paid; review needed.` };
+    }
+    return null;
+  }
+
+  // Adds one dated note line per Stripe payment (a re-delivered event adds nothing). paid_twice
+  // outranks underpaid.
+  async function recordConflict(invoiceId: string, conflict: Conflict, ref: string): Promise<void> {
+    const line = `${todayInLouisville(now())}: ${conflict.note}`;
+    await db.query(
+      `update invoices set
+         payment_conflict = case when payment_conflict = 'paid_twice' then payment_conflict else $2 end,
+         payment_conflict_note = case when coalesce(payment_conflict_note, '') = '' then $3
+                                      else payment_conflict_note || E'\\n' || $3 end
+       where id = $1 and strpos(coalesce(payment_conflict_note, ''), $4) = 0`,
+      [invoiceId, conflict.kind, line, ` ${ref} paid `],
+    );
+  }
+
+  // invoice.paid and checkout.session.completed: pay a payable invoice the payment covers, else
+  // record why not (a re-delivery of the payment already recorded is silent).
+  async function applyStripePayment(type: string, invoiceId: string, p: StripePayment, set: Record<string, unknown>): Promise<void> {
+    const updated = await markInvoice(invoiceId, set, { payable: true, minTotalCents: p.cents });
+    if (updated > 0) return;
+    const row = await readPaymentRow(invoiceId);
+    const conflict = row ? conflictFor(row, p) : null;
+    if (conflict === 'same') return;
+    if (!conflict) {
+      console.warn(`stripe webhook ${type} updated no invoice (invoice ${invoiceId}, ${p.ref})`);
+      return;
+    }
+    await recordConflict(invoiceId, conflict, p.ref);
+    console.warn(
+      conflict.kind === 'paid_twice'
+        ? `possible duplicate payment, review for refund (${type}, invoice ${invoiceId}, ${p.ref})`
+        : `stripe payment below invoice total (${type}, invoice ${invoiceId}, ${p.ref})`,
+    );
+  }
+
+  // A succeeded intent marks a payable invoice paid and records its own intent id, even if a newer
   // intent was stored since (the money was collected), as long as it covers the invoice total.
-  // When nothing is updated, the row says why: already paid (silent for the same intent
-  // re-delivered, a review line for a second intent), or paid less than the total.
+  // When nothing is updated, the row says why: already settled (silent for the same intent
+  // re-delivered; otherwise flagged paid twice with a review line), or paid less than the total.
   async function onPaymentSucceeded(
     invoiceId: string,
     paymentIntentId: string | null,
@@ -553,25 +800,25 @@ export function registerStripeRoutes(
     const updated = await markInvoice(
       invoiceId,
       paymentIntentId ? { ...set, stripe_payment_intent_id: paymentIntentId } : set,
-      { notPaid: true, minTotalCents: receivedCents },
+      { payable: true, minTotalCents: receivedCents },
     );
     if (updated > 0) return;
 
-    const { rows } = await db.query<{ payment_status: string; stripe_payment_intent_id: string | null; total: number }>(
-      'select payment_status, stripe_payment_intent_id, total from invoices where id = $1',
-      [invoiceId],
-    );
-    const row = rows[0];
+    const row = await readPaymentRow(invoiceId);
     const type = 'payment_intent.succeeded';
-    if (row?.payment_status === 'paid') {
-      if (row.stripe_payment_intent_id !== paymentIntentId) {
-        console.warn(
-          `possible duplicate payment, review for refund (invoice ${invoiceId}, stored payment intent ${row.stripe_payment_intent_id}, event payment intent ${paymentIntentId})`,
-        );
-      }
+    const ref = paymentIntentId ?? 'unknown payment intent';
+    const conflict = row
+      ? conflictFor(row, { ref, source: `Payment ${ref}`, cents: receivedCents, method: String(set.payment_method), paymentIntentId })
+      : null;
+    if (conflict === 'same') return;
+    if (conflict) await recordConflict(invoiceId, conflict, ref);
+    if (row && conflict?.kind === 'paid_twice') {
+      console.warn(
+        `possible duplicate payment, review for refund (invoice ${invoiceId}, stored payment intent ${row.stripe_payment_intent_id}, event payment intent ${paymentIntentId})`,
+      );
       return;
     }
-    if (row && receivedCents < Math.round(Number(row.total) * 100)) {
+    if (conflict?.kind === 'underpaid') {
       console.warn(`succeeded payment below invoice total (${type}, invoice ${invoiceId}, payment intent ${paymentIntentId})`);
       return;
     }
@@ -615,15 +862,41 @@ export function registerStripeRoutes(
     const paidAt = inv.status_transitions?.paid_at
       ? new Date(inv.status_transitions.paid_at * 1000).toISOString()
       : new Date().toISOString();
+    const cents = Number(inv.amount_paid ?? 0);
 
-    await markInvoice(appInvoiceId, {
-      payment_status: 'paid',
-      stripe_payment_status: 'succeeded',
-      paid_at: paidAt,
-      amount_paid: (inv.amount_paid ?? 0) / 100,
-      payment_method: paymentMethod,
-      stripe_payment_intent_id: paymentIntentId,
-    });
+    await applyStripePayment(
+      'invoice.paid',
+      appInvoiceId,
+      { ref: String(inv.id), source: `Stripe invoice ${inv.id}`, cents, method: paymentMethod, paymentIntentId },
+      {
+        payment_status: 'paid',
+        stripe_payment_status: 'succeeded',
+        paid_at: paidAt,
+        amount_paid: cents / 100,
+        payment_method: paymentMethod,
+        stripe_payment_intent_id: paymentIntentId,
+      },
+    );
+  }
+
+  async function onCheckoutCompleted(session: CheckoutSessionObject): Promise<void> {
+    const invoiceId = session.metadata?.invoiceId;
+    if (!isUuid(invoiceId) || session.payment_status !== 'paid') return;
+    const cents = Number(session.amount_total ?? 0);
+    const paymentIntentId = typeof session.payment_intent === 'string' ? session.payment_intent : null;
+    await applyStripePayment(
+      'checkout.session.completed',
+      invoiceId,
+      { ref: String(session.id), source: `Checkout session ${session.id}`, cents, method: 'credit_card', paymentIntentId },
+      {
+        payment_status: 'paid',
+        stripe_payment_status: 'succeeded',
+        paid_at: new Date().toISOString(),
+        amount_paid: cents / 100,
+        payment_method: 'credit_card',
+        ...(paymentIntentId ? { stripe_payment_intent_id: paymentIntentId } : {}),
+      },
+    );
   }
 
   // Unlike supabase-js, a failed DB write throws here, so Stripe gets a 500 and retries the event.
@@ -653,20 +926,9 @@ export function registerStripeRoutes(
           stripe_payment_status: 'failed',
         });
         break;
-      case 'checkout.session.completed': {
-        const session = object as CheckoutSessionObject;
-        const invoiceId = session.metadata?.invoiceId;
-        if (isUuid(invoiceId) && session.payment_status === 'paid') {
-          await markInvoice(invoiceId, {
-            payment_status: 'paid',
-            stripe_payment_status: 'succeeded',
-            paid_at: new Date().toISOString(),
-            amount_paid: (session.amount_total ?? 0) / 100,
-            payment_method: 'credit_card',
-          });
-        }
+      case 'checkout.session.completed':
+        await onCheckoutCompleted(object as CheckoutSessionObject);
         break;
-      }
       case 'invoice.paid':
         await onInvoicePaid(stripe, object as InvoiceObject);
         break;

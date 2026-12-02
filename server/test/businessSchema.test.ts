@@ -95,3 +95,24 @@ test('default test db skips the business migration', async () => {
   assert.equal(r.rows[0].n, 0);
   await db.close();
 });
+
+test('alc-a3h: invoices carry a queryable payment conflict flag and note; only known kinds are allowed', async () => {
+  const db = await createTestDb({ business: true });
+  const schema = await loadSchema(db, QUERYABLE_TABLES);
+  assert.ok(schema.columns.invoices.has('payment_conflict'));
+  assert.ok(schema.columns.invoices.has('payment_conflict_note'));
+  const customer = await insertCustomer(db);
+  const insert = (conflict: string | null) =>
+    db.query<{ id: string; payment_conflict: string | null; payment_conflict_note: string | null }>(
+      `insert into invoices (customer_id, invoice_number, due_date, subtotal, total, payment_conflict)
+       values ($1, 'C-' || substr(md5(random()::text), 1, 6), '2026-12-07', 10, 10, $2)
+       returning id, payment_conflict, payment_conflict_note`,
+      [customer, conflict],
+    );
+  const plain = (await insert(null)).rows[0];
+  assert.equal(plain.payment_conflict, null);
+  assert.equal(plain.payment_conflict_note, null);
+  for (const kind of ['paid_twice', 'underpaid']) assert.equal((await insert(kind)).rows[0].payment_conflict, kind);
+  assert.equal(await sqlState(insert('refund_me')), '23514');
+  await db.close();
+});

@@ -18,10 +18,15 @@ export default function InvoiceDetail() {
   const [showPayment, setShowPayment] = useState(false)
   const [showMarkPaid, setShowMarkPaid] = useState(false)
   const [textError, setTextError] = useState<string | null>(null)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
 
   const handleDelete = () => {
     if (invoice && confirm('Delete this invoice?')) {
-      deleteInvoice.mutate(invoice.id, { onSuccess: () => navigate('/documents/invoices') })
+      setDeleteError(null)
+      deleteInvoice.mutate(invoice.id, {
+        onSuccess: () => navigate('/documents/invoices'),
+        onError: (err) => setDeleteError(err instanceof Error ? err.message : 'Could not delete the invoice.'),
+      })
     }
   }
 
@@ -113,12 +118,21 @@ export default function InvoiceDetail() {
           </button>
           <button
             onClick={handleDelete}
-            className="border border-red-300 text-red-600 px-4 py-2 rounded-md text-sm font-medium hover:bg-red-50 transition-colors"
+            disabled={deleteInvoice.isPending}
+            className="border border-red-300 text-red-600 px-4 py-2 rounded-md text-sm font-medium hover:bg-red-50 transition-colors disabled:opacity-50"
           >
             Delete
           </button>
         </div>
       </div>
+
+      {deleteError && (
+        <p role="alert" className="mb-4 text-sm text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2">
+          {deleteError}
+        </p>
+      )}
+
+      {invoice.payment_conflict && <PaymentConflict kind={invoice.payment_conflict} note={invoice.payment_conflict_note} />}
 
       {/* Invoice Card */}
       <div className="bg-white rounded-lg shadow-sm border border-gray-100 p-6 space-y-4">
@@ -232,6 +246,18 @@ export default function InvoiceDetail() {
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+// alc-a3h: the webhook flags a Stripe payment it would not apply. paid_twice means money came in
+// for an invoice already settled (paid another way, refunded or deleted), so a refund is owed.
+function PaymentConflict({ kind, note }: { kind: string; note: string | null }) {
+  const title = kind === 'underpaid' ? 'Stripe payment below the invoice total, review needed' : 'Paid twice, refund needed'
+  return (
+    <div role="alert" className="mb-4 rounded-lg border-2 border-red-300 bg-red-50 px-4 py-3">
+      <p className="font-semibold text-red-800">{title}</p>
+      {note && <p className="mt-1 whitespace-pre-line text-sm text-red-700">{note}</p>}
     </div>
   )
 }

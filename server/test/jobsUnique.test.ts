@@ -38,6 +38,7 @@ test('migration makes (recurring_schedule_id, scheduled_date) unique and leaves 
   const { pg, db } = await dbBeforeUnique();
   const { customerId, scheduleId } = await seed(db);
   await addJob(db, customerId, scheduleId, '2026-06-03'); // a pre-existing, unique row
+  // Up to and including UNIQUE only: later migrations (e.g. 006) are not part of this step.
   assert.deepEqual(await runMigrations(db, dir, (f) => f <= UNIQUE), [UNIQUE]);
 
   await assert.rejects(addJob(db, customerId, scheduleId, '2026-06-03'), isUniqueViolation);

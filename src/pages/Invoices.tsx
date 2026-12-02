@@ -12,8 +12,14 @@ export default function Invoices() {
   const deleteInvoice = useDeleteInvoice()
   const [markPaidTarget, setMarkPaidTarget] = useState<{ id: string; number: string } | null>(null)
 
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+
   const handleDelete = (id: string) => {
-    if (confirm('Delete this invoice?')) deleteInvoice.mutate(id)
+    if (!confirm('Delete this invoice?')) return
+    setDeleteError(null)
+    deleteInvoice.mutate(id, {
+      onError: (err) => setDeleteError(err instanceof Error ? err.message : 'Could not delete the invoice.'),
+    })
   }
 
   // Summary stats
@@ -76,6 +82,12 @@ export default function Invoices() {
         </div>
       )}
 
+      {deleteError && (
+        <div role="alert" className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded mb-4">
+          {deleteError}
+        </div>
+      )}
+
       {invoices && invoices.length === 0 && (
         <div className="text-center py-12 text-gray-500">
           No invoices yet. Create one from a completed job!
@@ -107,6 +119,11 @@ export default function Invoices() {
                       {isOverdue && (
                         <span className="text-xs px-2 py-0.5 rounded-full bg-red-500 text-white font-medium">
                           Overdue
+                        </span>
+                      )}
+                      {invoice.payment_conflict === 'paid_twice' && (
+                        <span className="text-xs px-2 py-0.5 rounded-full bg-red-700 text-white font-medium">
+                          Refund needed
                         </span>
                       )}
                     </div>

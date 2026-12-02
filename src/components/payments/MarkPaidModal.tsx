@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import { useUpdateInvoiceStatus } from '@/hooks/useInvoices'
+import { useRecordPayment, type ManualPaymentMethod } from '@/hooks/useInvoices'
 
-type PaymentMethod = 'cash' | 'check' | 'ach' | 'credit_card'
+type PaymentMethod = ManualPaymentMethod
 
 type Props = {
   isOpen: boolean
@@ -19,7 +19,7 @@ const METHODS: Array<{ value: PaymentMethod; label: string; emoji: string }> = [
 ]
 
 export default function MarkPaidModal({ isOpen, onClose, invoiceId, invoiceNumber, onSuccess }: Props) {
-  const updateStatus = useUpdateInvoiceStatus()
+  const recordPayment = useRecordPayment()
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState<PaymentMethod | null>(null)
 
@@ -29,7 +29,7 @@ export default function MarkPaidModal({ isOpen, onClose, invoiceId, invoiceNumbe
     setError(null)
     setPending(method)
     try {
-      await updateStatus.mutateAsync({ id: invoiceId, status: 'paid', paymentMethod: method })
+      await recordPayment.mutateAsync({ id: invoiceId, paymentMethod: method })
       onSuccess?.()
       onClose()
     } catch (err) {

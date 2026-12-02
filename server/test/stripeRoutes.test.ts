@@ -46,6 +46,12 @@ function fakeStripe() {
     // changing the invoice while the intent is being created.
     onCreate: null as null | (() => Promise<void>),
     cancelError: null as unknown,
+    // The texted Stripe invoice as Stripe sees it (invoices.retrieve / voidInvoice).
+    stripeInvoiceStatus: 'open' as string | null,
+    stripeInvoiceRetrieveError: null as unknown,
+    voidError: null as unknown,
+    // Runs inside invoices.voidInvoice before it returns: lets a test look at the row mid-flow.
+    onVoid: null as null | (() => Promise<void>),
   };
   const rec = (method: string, ...args: unknown[]) => {
     calls.push({ method, args });
@@ -92,6 +98,18 @@ function fakeStripe() {
       async finalizeInvoice(id) {
         rec('invoices.finalizeInvoice', id);
         return { id: 'in_test_1', hosted_invoice_url: HOSTED };
+      },
+      async retrieve(id) {
+        rec('invoices.retrieve', id);
+        if (state.stripeInvoiceRetrieveError) throw state.stripeInvoiceRetrieveError;
+        return { id, status: state.stripeInvoiceStatus };
+      },
+      async voidInvoice(id) {
+        rec('invoices.voidInvoice', id);
+        if (state.onVoid) await state.onVoid();
+        if (state.voidError) throw state.voidError;
+        state.stripeInvoiceStatus = 'void';
+        return { id, status: 'void' };
       },
     },
     invoiceItems: {
@@ -178,6 +196,8 @@ async function setup(
   };
   const payIntent = (body: unknown, auth = true) => call('/api/stripe/create-payment-intent', body, { auth });
   const sendInvoice = (body: unknown, auth = true) => call('/api/stripe/send-invoice', body, { auth });
+  const recordPayment = (body: unknown, auth = true) => call('/api/stripe/record-payment', body, { auth });
+  const deleteInvoice = (body: unknown, auth = true) => call('/api/stripe/delete-invoice', body, { auth });
 
   // Stripe sends no Origin and no cookie; the payload bytes are what is signed.
   const webhook = async (payload: string, signature?: string) => {
@@ -193,7 +213,7 @@ async function setup(
     const payload = JSON.stringify(event);
     return webhook(payload, Stripe.webhooks.generateTestHeaderString({ payload, secret: WEBHOOK_SECRET }));
   };
-  return { db, fake, base, cookie, call, payIntent, sendInvoice, webhook, signedWebhook };
+  return { db, fake, base, cookie, call, payIntent, sendInvoice, recordPayment, deleteInvoice, webhook, signedWebhook };
 }
 
 type TestDb = Awaited<ReturnType<typeof setup>>['db'];
@@ -803,7 +823,8 @@ test('webhook processing, payment_failed, checkout.session.completed, unknown an
   const customer = await insertCustomer(db);
   const a = await insertInvoice(db, customer);
   const b = await insertInvoice(db, customer);
-  const c = await insertInvoice(db, customer);
+  // alc-a3h: a checkout payment must cover the total, so this invoice's total is the session amount.
+  const c = await insertInvoice(db, customer, { total: 25.99 });
   const d = await insertInvoice(db, customer);
 
   await signedWebhook(piEvent('payment_intent.processing', a));
@@ -1056,6 +1077,439 @@ test('webhook invoice.paid cross-checks the Stripe invoice id and derives the pa
   assert.ok(otherRow.paid_at instanceof Date);
 });
 
+// ---------- alc-a3h: record-payment and delete-invoice void the texted Stripe invoice first ----------
+
+const VOID_FAILED = 'Could not cancel the payment link texted for this invoice, so nothing was changed. Please try again.';
+
+async function setRow(db: TestDb, id: string, set: Record<string, unknown>) {
+  const keys = Object.keys(set);
+  await db.query(`update invoices set ${keys.map((k, i) => `${k} = $${i + 2}`).join(', ')} where id = $1`, [
+    id,
+    ...keys.map((k) => set[k]),
+  ]);
+}
+
+test('record-payment: cash voids the open Stripe invoice first, then records the payment', async () => {
+  const fixed = new Date('2026-12-02T15:00:00Z');
+  const { db, fake, recordPayment } = await setup({ now: fixed });
+  const invoice = await insertInvoice(db, await insertCustomer(db), { total: 80, stripe_invoice_id: 'in_open', stripe_invoice_url: HOSTED });
+  // While Stripe is voiding, the app row is still untouched: the void comes first.
+  let atVoid: Record<string, any> | undefined;
+  fake.state.onVoid = async () => {
+    atVoid = await invoiceRow(db, invoice);
+  };
+
+  const res = await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' });
+  assert.deepEqual(res, { status: 200, json: { success: true, invoiceId: invoice, stripe_invoice: 'voided' } });
+  assert.deepEqual(
+    fake.calls.map((c) => [c.method, c.args[0]]),
+    [
+      ['invoices.retrieve', 'in_open'],
+      ['invoices.voidInvoice', 'in_open'],
+    ],
+  );
+  assert.equal(atVoid?.payment_status, 'unpaid');
+  assert.equal(atVoid?.payment_method, null);
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_status, 'paid');
+  assert.equal(row.payment_method, 'cash');
+  assert.equal(row.amount_paid, 80);
+  assert.equal(row.paid_at.toISOString(), fixed.toISOString());
+  assert.equal(row.stripe_invoice_id, 'in_open');
+});
+
+test('record-payment: check on an uncollectible Stripe invoice voids it too (it is still payable)', async () => {
+  const { db, fake, recordPayment } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { stripe_invoice_id: 'in_unc' });
+  fake.state.stripeInvoiceStatus = 'uncollectible';
+  assert.equal((await recordPayment({ invoiceId: invoice, paymentMethod: 'check' })).status, 200);
+  assert.deepEqual(fake.find('invoices.voidInvoice').map((c) => c.args[0]), ['in_unc']);
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_status, 'paid');
+  assert.equal(row.payment_method, 'check');
+});
+
+test('record-payment: when the Stripe void fails, the invoice row is unchanged and the client gets an error', async () => {
+  const { db, fake, recordPayment } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { stripe_invoice_id: 'in_open' });
+  await setRow(db, invoice, { payment_status: 'failed', stripe_payment_status: 'failed' });
+  const before = await invoiceRow(db, invoice);
+
+  for (const failure of ['void', 'retrieve']) {
+    fake.state.voidError = failure === 'void' ? Object.assign(new Error('An error occurred with our connection to Stripe.'), { type: 'StripeConnectionError' }) : null;
+    fake.state.stripeInvoiceRetrieveError = failure === 'retrieve' ? new Error('Stripe is down') : null;
+    const errors = mock.method(console, 'error', () => {});
+    const res = await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' });
+    errors.mock.restore();
+    assert.deepEqual(res, { status: 502, json: { error: VOID_FAILED } }, failure);
+    assert.deepEqual(await invoiceRow(db, invoice), before, failure);
+    // Logged by ids and Stripe's message only.
+    assert.equal(errors.mock.callCount(), 1, failure);
+    assert.match(String(errors.mock.calls[0].arguments.join(' ')), new RegExp(`invoice ${invoice}`), failure);
+  }
+});
+
+test('record-payment: a Stripe invoice the customer already paid is 409 and nothing is recorded', async () => {
+  const { db, fake, recordPayment } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { stripe_invoice_id: 'in_paid' });
+  fake.state.stripeInvoiceStatus = 'paid';
+  const before = await invoiceRow(db, invoice);
+  const res = await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' });
+  assert.deepEqual(res, {
+    status: 409,
+    json: { error: 'The customer already paid this invoice through the texted payment link. Nothing was recorded.' },
+  });
+  assert.equal(fake.find('invoices.voidInvoice').length, 0);
+  assert.deepEqual(await invoiceRow(db, invoice), before);
+});
+
+test('record-payment: already void, draft, unknown to Stripe, or no Stripe invoice: records without voiding', async () => {
+  const { db, fake, recordPayment } = await setup();
+  const customer = await insertCustomer(db);
+  for (const status of ['void', 'draft']) {
+    fake.state.stripeInvoiceStatus = status;
+    const invoice = await insertInvoice(db, customer, { stripe_invoice_id: `in_${status}` });
+    assert.equal((await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' })).json.stripe_invoice, status === 'void' ? 'already_void' : 'not_payable');
+    assert.equal((await invoiceRow(db, invoice)).payment_status, 'paid', status);
+  }
+  fake.state.stripeInvoiceRetrieveError = Object.assign(new Error('No such invoice'), { code: 'resource_missing' });
+  const missing = await insertInvoice(db, customer, { stripe_invoice_id: 'in_other_mode' });
+  const warned = mock.method(console, 'warn', () => {});
+  assert.equal((await recordPayment({ invoiceId: missing, paymentMethod: 'check' })).json.stripe_invoice, 'missing');
+  warned.mock.restore();
+  assert.equal(warned.mock.callCount(), 1);
+  assert.equal((await invoiceRow(db, missing)).payment_status, 'paid');
+  assert.equal(fake.find('invoices.voidInvoice').length, 0);
+
+  const calls = fake.calls.length;
+  const plain = await insertInvoice(db, customer);
+  assert.deepEqual((await recordPayment({ invoiceId: plain, paymentMethod: 'credit_card' })).json, {
+    success: true,
+    invoiceId: plain,
+    stripe_invoice: 'none',
+  });
+  assert.equal(fake.calls.length, calls);
+  assert.equal((await invoiceRow(db, plain)).payment_method, 'credit_card');
+});
+
+test('record-payment without Stripe configured still records an invoice that was never texted', async () => {
+  const { db, recordPayment } = await setup({ stripe: false });
+  const customer = await insertCustomer(db);
+  const plain = await insertInvoice(db, customer);
+  assert.equal((await recordPayment({ invoiceId: plain, paymentMethod: 'cash' })).status, 200);
+  assert.equal((await invoiceRow(db, plain)).payment_status, 'paid');
+  // A texted invoice cannot be settled without Stripe to void its link.
+  const texted = await insertInvoice(db, customer, { stripe_invoice_id: 'in_open' });
+  const res = await recordPayment({ invoiceId: texted, paymentMethod: 'cash' });
+  assert.equal(res.status, 503);
+  assert.equal(res.json.error.code, 'STRIPE_UNCONFIGURED');
+  assert.equal((await invoiceRow(db, texted)).payment_status, 'unpaid');
+});
+
+test('record-payment input and state errors change nothing and never call Stripe', async () => {
+  const { db, fake, recordPayment } = await setup();
+  const customer = await insertCustomer(db);
+  const unpaid = await insertInvoice(db, customer, { stripe_invoice_id: 'in_open' });
+  for (const paymentMethod of [undefined, 'bitcoin', 'paid']) {
+    assert.deepEqual(await recordPayment({ invoiceId: unpaid, paymentMethod }), {
+      status: 400,
+      json: { error: 'paymentMethod must be cash, check, ach or credit_card' },
+    });
+  }
+  assert.deepEqual(await recordPayment({ paymentMethod: 'cash' }), { status: 400, json: { error: 'invoiceId is required' } });
+  for (const invoiceId of [NEW_ID, 'not-a-uuid']) {
+    assert.deepEqual(await recordPayment({ invoiceId, paymentMethod: 'cash' }), { status: 404, json: { error: 'Invoice not found' } });
+  }
+  const deleted = await insertInvoice(db, customer, { stripe_invoice_id: 'in_open' });
+  await setRow(db, deleted, { deleted_at: new Date().toISOString() });
+  assert.deepEqual(await recordPayment({ invoiceId: deleted, paymentMethod: 'cash' }), { status: 404, json: { error: 'Invoice not found' } });
+
+  const expected: Record<string, [number, string]> = {
+    paid: [400, 'Invoice already paid'],
+    processing: [409, 'A payment for this invoice is already processing'],
+    refunded: [409, 'Invoice was refunded'],
+  };
+  for (const [status, [code, error]] of Object.entries(expected)) {
+    const invoice = await insertInvoice(db, customer, { payment_status: status, stripe_invoice_id: 'in_open' });
+    const before = await invoiceRow(db, invoice);
+    assert.deepEqual(await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' }), { status: code, json: { error } }, status);
+    assert.deepEqual(await invoiceRow(db, invoice), before, status);
+  }
+  assert.equal(fake.calls.length, 0);
+  assert.equal((await invoiceRow(db, unpaid)).payment_status, 'unpaid');
+});
+
+test('record-payment: the invoice paid by the webhook during the void is 409 and keeps the webhook record', async () => {
+  const { db, fake, recordPayment } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { stripe_invoice_id: 'in_open' });
+  fake.state.onVoid = async () => {
+    await setRow(db, invoice, { payment_status: 'paid', payment_method: 'ach', stripe_payment_status: 'succeeded' });
+  };
+  assert.deepEqual(await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' }), {
+    status: 409,
+    json: { error: 'This invoice changed while the payment was being recorded. Reload and check it.' },
+  });
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_method, 'ach');
+});
+
+test('delete-invoice: voids the open Stripe invoice first, then soft-deletes the row', async () => {
+  const { db, fake, deleteInvoice } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { stripe_invoice_id: 'in_open' });
+  let atVoid: Record<string, any> | undefined;
+  fake.state.onVoid = async () => {
+    atVoid = await invoiceRow(db, invoice);
+  };
+  assert.deepEqual(await deleteInvoice({ invoiceId: invoice }), {
+    status: 200,
+    json: { success: true, invoiceId: invoice, stripe_invoice: 'voided' },
+  });
+  assert.deepEqual(fake.calls.map((c) => c.method), ['invoices.retrieve', 'invoices.voidInvoice']);
+  assert.equal(atVoid?.deleted_at, null);
+  const row = await invoiceRow(db, invoice);
+  assert.ok(row.deleted_at instanceof Date);
+  assert.equal(row.payment_status, 'unpaid');
+
+  // Deleting again is a no-op success; Stripe is not called again.
+  assert.equal((await deleteInvoice({ invoiceId: invoice })).status, 200);
+  assert.equal(fake.calls.length, 2);
+});
+
+test('delete-invoice: a failed Stripe void leaves the row undeleted and returns the error', async () => {
+  const { db, fake, deleteInvoice } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { stripe_invoice_id: 'in_open' });
+  fake.state.voidError = new Error('An error occurred with our connection to Stripe.');
+  const errors = mock.method(console, 'error', () => {});
+  const res = await deleteInvoice({ invoiceId: invoice });
+  errors.mock.restore();
+  assert.deepEqual(res, { status: 502, json: { error: VOID_FAILED } });
+  assert.equal((await invoiceRow(db, invoice)).deleted_at, null);
+});
+
+test('delete-invoice: an unpaid invoice the customer paid in Stripe is not deleted; a recorded one is', async () => {
+  const { db, fake, deleteInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  fake.state.stripeInvoiceStatus = 'paid';
+  const unrecorded = await insertInvoice(db, customer, { stripe_invoice_id: 'in_paid' });
+  assert.deepEqual(await deleteInvoice({ invoiceId: unrecorded }), {
+    status: 409,
+    json: { error: 'The customer already paid this invoice through the texted payment link, so it was not deleted.' },
+  });
+  assert.equal((await invoiceRow(db, unrecorded)).deleted_at, null);
+
+  const recorded = await insertInvoice(db, customer, { stripe_invoice_id: 'in_paid', payment_status: 'paid' });
+  assert.equal((await deleteInvoice({ invoiceId: recorded })).json.stripe_invoice, 'paid');
+  assert.ok((await invoiceRow(db, recorded)).deleted_at instanceof Date);
+  assert.equal(fake.find('invoices.voidInvoice').length, 0);
+
+  const plain = await insertInvoice(db, customer);
+  const calls = fake.calls.length;
+  assert.equal((await deleteInvoice({ invoiceId: plain })).json.stripe_invoice, 'none');
+  assert.equal(fake.calls.length, calls);
+  assert.deepEqual(await deleteInvoice({ invoiceId: NEW_ID }), { status: 404, json: { error: 'Invoice not found' } });
+  assert.deepEqual(await deleteInvoice({}), { status: 400, json: { error: 'invoiceId is required' } });
+});
+
+// ---------- alc-a3h: a Stripe payment never overwrites a settled invoice ----------
+
+const invoicePaidEvent = (appInvoiceId: string, stripeId: string, extra: Record<string, unknown> = {}) => ({
+  id: 'evt_paid',
+  object: 'event',
+  type: 'invoice.paid',
+  data: {
+    object: {
+      id: stripeId,
+      object: 'invoice',
+      metadata: { app_invoice_id: appInvoiceId },
+      amount_paid: 8000,
+      payment_intent: 'pi_texted',
+      status_transitions: { paid_at: 1_764_547_200 },
+      ...extra,
+    },
+  },
+});
+
+const checkoutEvent = (invoiceId: string, extra: Record<string, unknown> = {}) => ({
+  id: 'evt_cs',
+  object: 'event',
+  type: 'checkout.session.completed',
+  data: {
+    object: { id: 'cs_dup', object: 'checkout.session', metadata: { invoiceId }, payment_status: 'paid', amount_total: 8000, ...extra },
+  },
+});
+
+const PAID_AT = '2026-11-28T15:00:00.000Z';
+
+async function paidByCash(db: TestDb, customer: string, stripeInvoiceId: string) {
+  const invoice = await insertInvoice(db, customer, { total: 80, stripe_invoice_id: stripeInvoiceId });
+  await setRow(db, invoice, { payment_status: 'paid', payment_method: 'cash', amount_paid: 80, paid_at: PAID_AT });
+  return invoice;
+}
+
+test('webhook invoice.paid on a cash-paid invoice keeps cash and flags paid twice (a)', async () => {
+  const { db, signedWebhook } = await setup();
+  const invoice = await paidByCash(db, await insertCustomer(db), 'in_texted');
+  const warned = mock.method(console, 'warn', () => {});
+  assert.deepEqual(await signedWebhook(invoicePaidEvent(invoice, 'in_texted')), { status: 200, json: { received: true } });
+  // Stripe re-delivers the same event: one note line, one more log line, nothing else changes.
+  await signedWebhook(invoicePaidEvent(invoice, 'in_texted'));
+  warned.mock.restore();
+
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_status, 'paid');
+  assert.equal(row.payment_method, 'cash');
+  assert.equal(row.amount_paid, 80);
+  assert.equal(row.paid_at.toISOString(), PAID_AT);
+  assert.equal(row.stripe_payment_intent_id, null);
+  assert.equal(row.stripe_payment_status, null);
+  assert.equal(row.payment_conflict, 'paid_twice');
+  assert.match(row.payment_conflict_note, /Stripe invoice in_texted paid \$80\.00 by card, but this invoice was already paid by cash\. Refund needed\./);
+  assert.equal(row.payment_conflict_note.split('\n').length, 1);
+  assert.deepEqual(warned.mock.calls[0].arguments, [
+    `possible duplicate payment, review for refund (invoice.paid, invoice ${invoice}, in_texted)`,
+  ]);
+});
+
+test('webhook invoice.paid on a refunded invoice keeps it refunded and flags it (b)', async () => {
+  const { db, signedWebhook } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { total: 80, stripe_invoice_id: 'in_texted', payment_status: 'refunded' });
+  const warned = mock.method(console, 'warn', () => {});
+  await signedWebhook(invoicePaidEvent(invoice, 'in_texted'));
+  warned.mock.restore();
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_status, 'refunded');
+  assert.equal(row.payment_method, null);
+  assert.equal(row.paid_at, null);
+  assert.equal(row.payment_conflict, 'paid_twice');
+  assert.match(row.payment_conflict_note, /but this invoice was already refunded\. Refund needed\./);
+  assert.equal(warned.mock.callCount(), 1);
+});
+
+test('webhook invoice.paid below the invoice total does not mark it paid (c)', async () => {
+  const { db, signedWebhook } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db), { total: 80, stripe_invoice_id: 'in_texted' });
+  const warned = mock.method(console, 'warn', () => {});
+  await signedWebhook(invoicePaidEvent(invoice, 'in_texted', { amount_paid: 7999 }));
+  warned.mock.restore();
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_status, 'unpaid');
+  assert.equal(row.paid_at, null);
+  assert.equal(row.payment_method, null);
+  assert.equal(Number(row.amount_paid), 0);
+  assert.equal(row.payment_conflict, 'underpaid');
+  assert.match(row.payment_conflict_note, /Stripe invoice in_texted paid \$79\.99, less than the \$80\.00 total\. Not marked paid; review needed\./);
+  assert.deepEqual(warned.mock.calls.map((c) => c.arguments), [
+    [`stripe payment below invoice total (invoice.paid, invoice ${invoice}, in_texted)`],
+  ]);
+});
+
+test('webhook invoice.paid: a second card payment or a deleted invoice is flagged; the same payment re-delivered is not', async () => {
+  const { db, signedWebhook } = await setup();
+  const customer = await insertCustomer(db);
+  // Paid in the app by card (pi_app), then the texted link was paid too (pi_texted).
+  const card = await insertInvoice(db, customer, { total: 80, stripe_invoice_id: 'in_card' });
+  await setRow(db, card, {
+    payment_status: 'paid',
+    payment_method: 'credit_card',
+    stripe_payment_status: 'succeeded',
+    stripe_payment_intent_id: 'pi_app',
+    paid_at: PAID_AT,
+    amount_paid: 80,
+  });
+  const deleted = await insertInvoice(db, customer, { total: 80, stripe_invoice_id: 'in_deleted' });
+  await setRow(db, deleted, { deleted_at: PAID_AT });
+  const normal = await insertInvoice(db, customer, { total: 80, stripe_invoice_id: 'in_normal' });
+
+  const warned = mock.method(console, 'warn', () => {});
+  await signedWebhook(invoicePaidEvent(card, 'in_card'));
+  await signedWebhook(invoicePaidEvent(deleted, 'in_deleted'));
+  await signedWebhook(invoicePaidEvent(normal, 'in_normal'));
+  const paidOnce = await invoiceRow(db, normal);
+  await signedWebhook(invoicePaidEvent(normal, 'in_normal'));
+  warned.mock.restore();
+
+  const cardRow = await invoiceRow(db, card);
+  assert.equal(cardRow.stripe_payment_intent_id, 'pi_app');
+  assert.equal(cardRow.payment_conflict, 'paid_twice');
+  assert.match(cardRow.payment_conflict_note, /already paid by card/);
+  const deletedRow = await invoiceRow(db, deleted);
+  assert.equal(deletedRow.payment_status, 'unpaid');
+  assert.equal(deletedRow.payment_conflict, 'paid_twice');
+  assert.match(deletedRow.payment_conflict_note, /but this invoice was deleted in the app\. Refund needed\./);
+
+  const normalRow = await invoiceRow(db, normal);
+  assert.equal(normalRow.payment_status, 'paid');
+  assert.equal(normalRow.payment_conflict, null);
+  assert.equal(normalRow.paid_at.getTime(), paidOnce.paid_at.getTime());
+  assert.equal(warned.mock.callCount(), 2);
+});
+
+test('webhook checkout.session.completed: cash-paid kept and flagged, refunded kept and flagged, short not paid (d)', async () => {
+  const { db, signedWebhook } = await setup();
+  const customer = await insertCustomer(db);
+  const cash = await paidByCash(db, customer, 'in_x');
+  const refunded = await insertInvoice(db, customer, { total: 80, payment_status: 'refunded' });
+  const short = await insertInvoice(db, customer, { total: 80 });
+  const ok = await insertInvoice(db, customer, { total: 80 });
+
+  const warned = mock.method(console, 'warn', () => {});
+  await signedWebhook(checkoutEvent(cash));
+  await signedWebhook(checkoutEvent(refunded));
+  await signedWebhook(checkoutEvent(short, { amount_total: 7999 }));
+  await signedWebhook(checkoutEvent(ok, { payment_intent: 'pi_cs' }));
+  await signedWebhook(checkoutEvent(ok, { payment_intent: 'pi_cs' }));
+  warned.mock.restore();
+
+  const cashRow = await invoiceRow(db, cash);
+  assert.equal(cashRow.payment_status, 'paid');
+  assert.equal(cashRow.payment_method, 'cash');
+  assert.equal(cashRow.paid_at.toISOString(), PAID_AT);
+  assert.equal(cashRow.payment_conflict, 'paid_twice');
+  assert.match(cashRow.payment_conflict_note, /Checkout session cs_dup paid \$80\.00 by card, but this invoice was already paid by cash\. Refund needed\./);
+
+  const refundedRow = await invoiceRow(db, refunded);
+  assert.equal(refundedRow.payment_status, 'refunded');
+  assert.equal(refundedRow.payment_conflict, 'paid_twice');
+
+  const shortRow = await invoiceRow(db, short);
+  assert.equal(shortRow.payment_status, 'unpaid');
+  assert.equal(shortRow.payment_conflict, 'underpaid');
+
+  const okRow = await invoiceRow(db, ok);
+  assert.equal(okRow.payment_status, 'paid');
+  assert.equal(okRow.stripe_payment_intent_id, 'pi_cs');
+  assert.equal(okRow.payment_conflict, null);
+  assert.deepEqual(warned.mock.calls.map((c) => c.arguments), [
+    [`possible duplicate payment, review for refund (checkout.session.completed, invoice ${cash}, cs_dup)`],
+    [`possible duplicate payment, review for refund (checkout.session.completed, invoice ${refunded}, cs_dup)`],
+    [`stripe payment below invoice total (checkout.session.completed, invoice ${short}, cs_dup)`],
+  ]);
+});
+
+test('webhook payment_intent.succeeded: a refunded or cash-paid invoice is kept and flagged paid twice', async () => {
+  const { db, signedWebhook } = await setup();
+  const customer = await insertCustomer(db);
+  const refunded = await insertInvoice(db, customer, { payment_status: 'refunded' });
+  // A stale in-app intent the customer completed after the cash was recorded.
+  const cash = await insertInvoice(db, customer);
+  await setRow(db, cash, { payment_status: 'paid', payment_method: 'cash', stripe_payment_intent_id: 'pi_test_1', paid_at: PAID_AT });
+
+  const warned = mock.method(console, 'warn', () => {});
+  await signedWebhook(piEvent('payment_intent.succeeded', refunded));
+  await signedWebhook(piEvent('payment_intent.succeeded', cash));
+  warned.mock.restore();
+
+  const refundedRow = await invoiceRow(db, refunded);
+  assert.equal(refundedRow.payment_status, 'refunded');
+  assert.equal(refundedRow.paid_at, null);
+  assert.equal(refundedRow.payment_conflict, 'paid_twice');
+  const cashRow = await invoiceRow(db, cash);
+  assert.equal(cashRow.payment_method, 'cash');
+  assert.equal(cashRow.payment_conflict, 'paid_twice');
+  assert.match(cashRow.payment_conflict_note, /Payment pi_test_1 paid \$45\.50 by card, but this invoice was already paid by cash\. Refund needed\./);
+  assert.equal(warned.mock.callCount(), 2);
+});
+
 // ---------- Origin, auth, configuration ----------
 
 test('Origin: the webhook needs none; every other POST still does', async () => {
@@ -1066,7 +1520,7 @@ test('Origin: the webhook needs none; every other POST still does', async () => 
   const errors = mock.method(console, 'error', () => {});
   assert.equal((await webhook('{}', 'garbage')).status, 400);
   errors.mock.restore();
-  for (const path of ['/api/stripe/create-payment-intent', '/api/stripe/send-invoice', '/api/auth/login', '/api/nowhere']) {
+  for (const path of ['/api/stripe/create-payment-intent', '/api/stripe/send-invoice', '/api/stripe/record-payment', '/api/stripe/delete-invoice', '/api/auth/login', '/api/nowhere']) {
     for (const origin of [null, 'https://evil.example']) {
       const res = await call(path, {}, { origin });
       assert.equal(res.status, 403, `${path} ${origin}`);
@@ -1076,8 +1530,13 @@ test('Origin: the webhook needs none; every other POST still does', async () => 
 });
 
 test('payment and invoice routes need a session; the webhook does not', async () => {
-  const { payIntent, sendInvoice } = await setup();
-  for (const res of [await payIntent({ invoiceId: NEW_ID }, false), await sendInvoice({ existingInvoiceId: NEW_ID }, false)]) {
+  const { payIntent, sendInvoice, recordPayment, deleteInvoice } = await setup();
+  for (const res of [
+    await payIntent({ invoiceId: NEW_ID }, false),
+    await sendInvoice({ existingInvoiceId: NEW_ID }, false),
+    await recordPayment({ invoiceId: NEW_ID, paymentMethod: 'cash' }, false),
+    await deleteInvoice({ invoiceId: NEW_ID }, false),
+  ]) {
     assert.equal(res.status, 401);
     assert.equal(res.json.error.code, 'UNAUTHENTICATED');
   }
