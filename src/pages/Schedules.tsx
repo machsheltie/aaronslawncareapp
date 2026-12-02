@@ -8,6 +8,7 @@ import {
   FREQUENCY_OPTIONS,
 } from '@/hooks/useRecurringSchedules'
 import { SERVICE_TYPES } from '@/hooks/useJobs'
+import FormError from '@/components/common/FormError'
 
 export default function Schedules() {
   const { data: schedules, isLoading } = useRecurringSchedules()
@@ -18,13 +19,19 @@ export default function Schedules() {
   const [skipDate, setSkipDate] = useState('')
   const [skipReason, setSkipReason] = useState('')
 
-  const handlePause = (id: string, isPaused: boolean) => {
+  const handlePause = (id: string, name: string, isPaused: boolean) => {
     if (isPaused) {
       pauseSchedule.mutate({ id, pause: false })
-    } else {
-      const reason = prompt('Pause reason (optional):')
-      pauseSchedule.mutate({ id, pause: true, reason: reason || undefined })
+      return
     }
+    const reason = prompt(
+      `Pause ${name}? Their upcoming scheduled visits will be cancelled until you resume.
+
+Reason (optional):`,
+    )
+    // Cancel on the prompt means "don't pause"; an empty answer is a pause with no reason.
+    if (reason === null) return
+    pauseSchedule.mutate({ id, pause: true, reason: reason || undefined })
   }
 
   const handleSkip = () => {
@@ -41,6 +48,14 @@ export default function Schedules() {
     }
   }
 
+  const actionError = pauseSchedule.error
+    ? `Couldn't ${pauseSchedule.variables?.pause === false ? 'resume' : 'pause'} the schedule: ${pauseSchedule.error.message}`
+    : skipWeek.error
+      ? `Couldn't skip that date: ${skipWeek.error.message}`
+      : deleteSchedule.error
+        ? `Couldn't delete the schedule: ${deleteSchedule.error.message}`
+        : null
+
   return (
     <div>
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
@@ -55,6 +70,8 @@ export default function Schedules() {
           + New Job
         </Link>
       </div>
+
+      <FormError className="mb-4" message={actionError} />
 
       {isLoading && (
         <div className="flex justify-center py-12">
@@ -103,7 +120,7 @@ export default function Schedules() {
 
                   <div className="flex flex-wrap items-center gap-1 ml-4">
                     <button
-                      onClick={() => handlePause(schedule.id, isPaused)}
+                      onClick={() => handlePause(schedule.id, schedule.customers?.name ?? 'this schedule', isPaused)}
                       className={`text-xs px-2 py-1 rounded transition-colors ${
                         isPaused
                           ? 'bg-green-100 text-green-700 hover:bg-green-200'

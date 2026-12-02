@@ -43,12 +43,20 @@ export default function Jobs() {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
         <h2 className="text-2xl font-bold text-gray-800">Jobs</h2>
-        <Link
-          to="/jobs/new"
-          className="inline-flex items-center justify-center bg-brand-green text-white px-4 py-2 rounded-md font-medium hover:bg-brand-accent transition-colors"
-        >
-          + New Job
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to="/schedules"
+            className="inline-flex items-center justify-center border border-brand-green text-brand-green px-4 py-2 rounded-md font-medium hover:bg-green-50 transition-colors"
+          >
+            Recurring schedules
+          </Link>
+          <Link
+            to="/jobs/new"
+            className="inline-flex items-center justify-center bg-brand-green text-white px-4 py-2 rounded-md font-medium hover:bg-brand-accent transition-colors"
+          >
+            + New Job
+          </Link>
+        </div>
       </div>
 
       {/* Filters */}

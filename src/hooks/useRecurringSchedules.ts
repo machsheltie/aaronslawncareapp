@@ -32,6 +32,25 @@ export function useRecurringSchedules() {
   })
 }
 
+export type CustomerScheduleSummary = Pick<RecurringSchedule, 'id' | 'service_type' | 'frequency' | 'is_active' | 'paused_at'>
+
+/** One customer's recurring schedules (paused ones too, so they can be resumed from the Schedules page). */
+export function useCustomerSchedules(customerId: string | undefined) {
+  return useQuery({
+    queryKey: ['recurring_schedules', 'customer', customerId],
+    enabled: !!customerId,
+    queryFn: async () => {
+      const { data, error } = await api
+        .from('recurring_schedules')
+        .select('id, service_type, frequency, is_active, paused_at')
+        .eq('customer_id', customerId!)
+        .order('created_at', { ascending: false })
+      if (error) throw error
+      return (data ?? []) as CustomerScheduleSummary[]
+    },
+  })
+}
+
 export function useCreateRecurringSchedule() {
   const queryClient = useQueryClient()
 
@@ -61,25 +80,32 @@ export function usePauseSchedule() {
 
   return useMutation({
     mutationFn: async ({ id, pause, reason }: { id: string; pause: boolean; reason?: string }) => {
-      const updates = pause
-        ? { paused_at: new Date().toISOString(), pause_reason: reason || null, is_active: false }
-        : { paused_at: null, pause_reason: null, is_active: true }
+      if (pause) {
+        // Cancel the visits first. If that fails, the schedule is left running (and the error is
+        // shown) rather than "paused" with its visits still on My Day. Cancelled, not deleted.
+        await cancelFutureVisits(id)
+        const { error } = await api
+          .from('recurring_schedules')
+          .update({ paused_at: new Date().toISOString(), pause_reason: reason || null, is_active: false })
+          .eq('id', id)
+        if (error) throw error
+        return
+      }
 
       const { error } = await api
         .from('recurring_schedules')
-        .update(updates)
+        .update({ paused_at: null, pause_reason: null, is_active: true })
         .eq('id', id)
       if (error) throw error
 
-      // If unpausing, regenerate upcoming jobs
-      if (!pause) {
-        const { data: schedule } = await api
-          .from('recurring_schedules')
-          .select('*')
-          .eq('id', id)
-          .single()
-        if (schedule) await generateOrDefer(schedule as RecurringSchedule)
-      }
+      // Resuming: bring back the visits the pause cancelled, then generate the ones still to come.
+      await restorePausedVisits(id)
+      const { data: schedule } = await api
+        .from('recurring_schedules')
+        .select('*')
+        .eq('id', id)
+        .single()
+      if (schedule) await generateOrDefer(schedule as RecurringSchedule)
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['recurring_schedules'] })
@@ -135,16 +161,9 @@ export function useDeleteRecurringSchedule() {
 
   return useMutation({
     mutationFn: async ({ id, cancelFutureJobs }: { id: string; cancelFutureJobs: boolean }) => {
-      if (cancelFutureJobs) {
-        // Cancel all future scheduled jobs for this recurring schedule
-        const today = todayInLouisville()
-        await api
-          .from('jobs')
-          .update({ status: 'cancelled' })
-          .eq('recurring_schedule_id', id)
-          .eq('status', 'scheduled')
-          .gte('scheduled_date', today)
-      }
+      // Delete the schedule only once its future visits are cancelled. Otherwise they would stay
+      // scheduled with no schedule behind them.
+      if (cancelFutureJobs) await cancelFutureVisits(id)
 
       const { error } = await api
         .from('recurring_schedules')
@@ -157,6 +176,45 @@ export function useDeleteRecurringSchedule() {
       queryClient.invalidateQueries({ queryKey: ['jobs'] })
     },
   })
+}
+
+// Cancels one schedule's visits that are still to come (from today, Louisville time). The visits
+// are kept as cancelled, not deleted. Throws if the update fails.
+async function cancelFutureVisits(scheduleId: string) {
+  const { error } = await api
+    .from('jobs')
+    .update({ status: 'cancelled' })
+    .eq('recurring_schedule_id', scheduleId)
+    .eq('status', 'scheduled')
+    .gte('scheduled_date', todayInLouisville())
+  if (error) throw error
+}
+
+// Resuming a schedule: the generator never re-creates a cancelled visit, so put back the ones the
+// pause cancelled. A future cancelled visit with no skip date was cancelled by the pause (a skip,
+// from Skip Week or cancelling a recurring visit, always leaves a skip date). Throws on failure.
+async function restorePausedVisits(scheduleId: string) {
+  const { data: cancelled, error: findError } = await api
+    .from('jobs')
+    .select('id, scheduled_date')
+    .eq('recurring_schedule_id', scheduleId)
+    .eq('status', 'cancelled')
+    .gte('scheduled_date', todayInLouisville())
+    .is('deleted_at', null)
+  if (findError) throw findError
+
+  const skipped = await generatorStore.skipDates(scheduleId)
+  const ids = ((cancelled ?? []) as { id: string; scheduled_date: string }[])
+    .filter((j) => !skipped.has(j.scheduled_date))
+    .map((j) => j.id)
+  if (ids.length === 0) return
+
+  const { error } = await api
+    .from('jobs')
+    .update({ status: 'scheduled' })
+    .in('id', ids)
+    .eq('status', 'cancelled')
+  if (error) throw error
 }
 
 // The generator's database access. Each call throws if the request fails (api returns errors

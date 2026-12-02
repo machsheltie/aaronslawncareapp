@@ -7,6 +7,7 @@ import { photoView, readyUrl, markLoadFailed, resolvePhotoUrls, photoProblemText
 import type { PhotoType } from '@/hooks/usePhotos'
 import { SERVICE_TYPES, useJobs, getServiceLabels } from '@/hooks/useJobs'
 import { useCustomerServices } from '@/hooks/useCustomerServices'
+import { useCustomerSchedules } from '@/hooks/useRecurringSchedules'
 import { useCustomerComms, useAddComm, useDeleteComm } from '@/hooks/useCustomerComms'
 import FollowUpForm from '@/components/FollowUpForm'
 import CustomerDocs from '@/components/CustomerDocs'
@@ -143,6 +144,7 @@ const FREQ_LABELS: Record<string, string> = {
 
 function InfoTab({ customer }: { customer: { id: string; phone: string; email: string | null; property_address: string; property_city: string | null; property_state: string | null; property_zip: string | null; property_size: string | null; notes: string | null; is_active: boolean | null; created_at: string | null } }) {
   const { data: services } = useCustomerServices(customer.id)
+  const { data: schedules } = useCustomerSchedules(customer.id)
 
   return (
     <div className="bg-white rounded-lg shadow-sm border border-gray-100 p-6 space-y-4">
@@ -180,6 +182,29 @@ function InfoTab({ customer }: { customer: { id: string; phone: string; email: s
           </div>
         )}
       </Section>
+
+      {schedules && schedules.length > 0 && (
+        <Section title="Recurring schedule">
+          <div className="space-y-1.5">
+            {schedules.map((sch) => (
+              <div key={sch.id} className="flex items-center gap-2 text-sm">
+                <span className="font-medium text-gray-800">
+                  {SERVICE_TYPES.find(s => s.value === sch.service_type)?.label ?? sch.service_type}
+                </span>
+                <span className="text-xs px-1.5 py-0.5 rounded bg-green-100 text-green-700 font-medium">
+                  {FREQ_LABELS[sch.frequency] ?? sch.frequency}
+                </span>
+                {sch.paused_at && (
+                  <span className="text-xs px-1.5 py-0.5 rounded bg-orange-100 text-orange-700 font-medium">Paused</span>
+                )}
+              </div>
+            ))}
+          </div>
+          <Link to="/schedules" className="text-sm text-brand-green hover:underline mt-2 inline-block">
+            Manage on the Recurring schedules page
+          </Link>
+        </Section>
+      )}
 
       {customer.notes && (
         <Section title="Notes">
