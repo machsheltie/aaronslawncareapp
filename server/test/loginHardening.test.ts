@@ -230,6 +230,15 @@ test('unlockLogin with an ip also clears that IP lockout', async () => {
   assert.equal((await login(base, EMAIL, PASSWORD, '9.9.9.9')).status, 200);
 });
 
+test('unlockLogin with an IPv6 address clears the lockout of its whole /64', async () => {
+  const { base, db } = await setup();
+  for (let i = 0; i < 20; i++) await login(base, `u${i}@example.com`, 'bad', `2001:db8:abcd:12::${i + 1}`);
+  assert.equal((await login(base, EMAIL, PASSWORD, '2001:db8:abcd:12::99')).status, 429);
+  const res = await unlockLogin(db, EMAIL, { ip: '2001:db8:abcd:12::5' });
+  assert.equal(res.deleted, 20);
+  assert.equal((await login(base, EMAIL, PASSWORD, '2001:db8:abcd:12::99')).status, 200);
+});
+
 test('unlockLogin rejects an empty email', async () => {
   const { db } = await setup();
   await assert.rejects(() => unlockLogin(db, '  '), /Email is required/);
@@ -252,7 +261,7 @@ test('a 15,000-character client-IP header stores at most 45 characters (falls ba
   const { rows } = await db.query<{ ip: string }>('select ip from login_attempts order by id');
   assert.equal(rows.length, 4);
   assert.ok(rows.every((r) => r.ip.length <= 45), rows.map((r) => r.ip.length).join(','));
-  assert.deepEqual(rows.map((r) => r.ip), [rows[0].ip, rows[0].ip, rows[0].ip, '2001:db8::1']);
+  assert.deepEqual(rows.map((r) => r.ip), [rows[0].ip, rows[0].ip, rows[0].ip, '2001:db8::']); // an IPv6 client is keyed by its /64
   assert.match(rows[0].ip, /127\.0\.0\.1$/);
 });
 
@@ -309,4 +318,41 @@ test('the same 25 logins correctly signed by Netlify each get their own IP bucke
   for (let i = 0; i < 25; i++) assert.equal((await forgedLogin(base, i, netlifySign(PROXY_SECRET))).status, 401);
   const { rows } = await db.query<{ n: string }>('select count(distinct ip)::text as n from login_attempts');
   assert.equal(rows[0].n, '25');
+});
+
+// One home connection owns a whole /64, so a signed login from each of 21 addresses in it must
+// still count as one client.
+const signedLogin = (base: string, i: number, ip: string) =>
+  fetch(base + '/api/auth/login', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      origin: ORIGIN,
+      'x-nf-client-connection-ip': ip,
+      'x-nf-sign': netlifySign(PROXY_SECRET),
+    },
+    body: JSON.stringify({ email: `stranger${i}@example.com`, password: 'bad' }),
+  });
+
+test('21 bad logins from 21 addresses in one IPv6 /64, validly signed, hit the limit on the 21st and bcrypt runs at most 20 times', async () => {
+  const { base, db } = await setup();
+  const compare = mock.method(bcrypt, 'compare');
+  const statuses: number[] = [];
+  try {
+    for (let i = 0; i < 21; i++) statuses.push((await signedLogin(base, i, `2001:db8:abcd:12::${(i + 1).toString(16)}`)).status);
+  } finally {
+    compare.mock.restore();
+  }
+  assert.deepEqual(statuses, [...Array(IP_THRESHOLD).fill(401), 429]);
+  assert.ok(compare.mock.callCount() <= IP_THRESHOLD, `bcrypt ran ${compare.mock.callCount()} times`);
+  const { rows } = await db.query<{ ip: string }>('select distinct ip from login_attempts');
+  assert.deepEqual(rows.map((r) => r.ip), ['2001:db8:abcd:12::']);
+});
+
+test('addresses in different IPv6 /64s, IPv4 addresses and IPv4-mapped IPv6 addresses each keep their own bucket', async () => {
+  const { base, db } = await setup();
+  const ips = ['2001:db8:abcd:12::1', '2001:db8:abcd:13::1', '2001:db8:abcd:14:ffff::1', '1.2.3.4', '1.2.3.5', '::ffff:1.2.3.6'];
+  for (const [i, ip] of ips.entries()) assert.equal((await signedLogin(base, i, ip)).status, 401, ip);
+  const { rows } = await db.query<{ ip: string }>('select distinct ip from login_attempts order by ip');
+  assert.deepEqual(rows.map((r) => r.ip).sort(), ['1.2.3.4', '1.2.3.5', '2001:db8:abcd:12::', '2001:db8:abcd:13::', '2001:db8:abcd:14::', '::ffff:1.2.3.6'].sort());
 });

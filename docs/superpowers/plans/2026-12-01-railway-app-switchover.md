@@ -339,7 +339,7 @@ Operations with outside effects. Run them in order and record each result in the
 
 - [ ] **Bucket:** create a Railway bucket `aarons-files` in project `aarons-lawn-care`. Set `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` on `api` from its credentials, plus a random 32-byte hex `PHOTO_LINK_SECRET`.
 - [ ] **Stripe variables:** set `STRIPE_SECRET_KEY` on `api`, in the same mode as the production app's `VITE_STRIPE_PUBLISHABLE_KEY`. Check that key's prefix with `netlify env:get` without printing the value. If production is live mode and only test keys exist locally, leave Stripe unset and post a question for the owner.
-- [ ] **Proxy hops:** set `TRUSTED_PROXY_HOPS=2`.
+- [ ] **Proxy signature:** set the same random `NETLIFY_PROXY_SECRET` (32 characters or more) on `api` and on the app's Netlify site (Runtime scope), then redeploy the site. See `server/README.md`.
 - [ ] **Deploy the server:** from `app/`, run `railway up server --path-as-root --service api`. Expect:
   - the health check is green;
   - the logs show `tables:` listing all 16;

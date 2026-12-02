@@ -121,7 +121,7 @@ test('a request with a valid x-nf-sign has its x-nf-client-connection-ip used as
   assert.equal(await ipOf(base, { ...forged, 'x-nf-sign': netlifySign(PROXY_SECRET) }), '104.12.5.6');
   assert.equal(
     await ipOf(base, { 'x-nf-client-connection-ip': '2001:db8::1', 'x-nf-sign': netlifySign(PROXY_SECRET) }),
-    '2001:db8::1',
+    '2001:db8::', // an IPv6 client is keyed by its /64
   );
 });
 

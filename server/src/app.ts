@@ -6,6 +6,7 @@ import { createRouter, HttpError, type Ctx, type Reply, type Router } from './ht
 import { readJson, readRaw } from './http/body.ts';
 import { SESSION_COOKIE_NAME, parseCookies, sessionCookie } from './http/cookies.ts';
 import { verifyNetlifySignature } from './http/netlifySignature.ts';
+import { ipBucketKey } from './http/ipBucket.ts';
 
 const BODY_LIMIT = 1_000_000;
 // Longest textual IPv6 address (an IPv4-mapped one).
@@ -62,13 +63,15 @@ export function createApp(deps: {
     // Every other request is keyed by the socket address: behind Railway's edge that is the edge's
     // own address, so all unsigned callers share one rate-limit bucket however they rotate headers.
     // Only an IPv4/IPv6 literal of at most 45 characters is kept (it is stored per login attempt).
+    // An IPv6 address is reduced to its /64 prefix, so one connection cannot rotate addresses to
+    // get a fresh bucket each time.
     const sign = req.headers['x-nf-sign'];
     if (verifyNetlifySignature(typeof sign === 'string' ? sign : undefined, deps.config.netlifyProxySecret, Date.now())) {
       const nf = req.headers['x-nf-client-connection-ip'];
-      if (typeof nf === 'string' && isIpLiteral(nf.trim())) return nf.trim();
+      if (typeof nf === 'string' && isIpLiteral(nf.trim())) return ipBucketKey(nf.trim());
     }
     const socketIp = req.socket.remoteAddress ?? '';
-    return isIpLiteral(socketIp) ? socketIp : '';
+    return isIpLiteral(socketIp) ? ipBucketKey(socketIp) : '';
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse, state: RequestState): Promise<void> {
