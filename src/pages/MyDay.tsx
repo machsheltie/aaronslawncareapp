@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { useJobs, useUpdateJob, useCreateJob, useRescheduleJob, useRainDay, SERVICE_TYPES, SERVICE_EQUIPMENT, parseServiceTypes, getServiceLabels } from '@/hooks/useJobs'
+import { useRainDayFlow } from '@/hooks/useRainDayFlow'
+import RainDayOutcome from '@/components/RainDayOutcome'
+import { useJobs, useUpdateJob, useCreateJob, useRescheduleJob, SERVICE_TYPES, SERVICE_EQUIPMENT, parseServiceTypes, getServiceLabels } from '@/hooks/useJobs'
 import { useCreateCustomer } from '@/hooks/useCustomers'
 import { useTodayReminders, useCompleteReminder } from '@/hooks/useReminders'
 import FollowUpForm from '@/components/FollowUpForm'
@@ -32,7 +34,7 @@ export default function MyDay() {
   const generateJobs = useGenerateUpcomingJobs()
   const skipWeek = useSkipWeek()
   const rescheduleJob = useRescheduleJob()
-  const rainDay = useRainDay()
+  const rainDay = useRainDayFlow(() => refetch())
 
   const [workflow, setWorkflow] = useState<WorkflowState>({ step: 'idle' })
   const [showRainDay, setShowRainDay] = useState(false)
@@ -399,6 +401,10 @@ export default function MyDay() {
         )
       })()}
 
+      {rainDay.outcome && (
+        <RainDayOutcome outcome={rainDay.outcome} onRetry={rainDay.retry} onDismiss={rainDay.dismiss} retrying={rainDay.isPending} />
+      )}
+
       {/* Rain Day Modal */}
       {showRainDay && (
         <div className="border-2 border-green-300 rounded-lg p-4 mb-4" style={{ backgroundColor: '#dff7df' }}>
@@ -414,17 +420,8 @@ export default function MyDay() {
             <button
               onClick={() => {
                 if (!rainDayDate) return
-                rainDay.mutate(
-                  { fromDate: getToday(), toDate: rainDayDate },
-                  {
-                    onSuccess: (result) => {
-                      setShowRainDay(false)
-                      const dateLabel = formatDate(rainDayDate, { weekday: 'long', month: 'long', day: 'numeric' })
-                      alert(`${result.count} job${result.count !== 1 ? 's' : ''} moved to ${dateLabel}`)
-                      refetch()
-                    },
-                  }
-                )
+                setShowRainDay(false)
+                rainDay.start(getToday(), rainDayDate)
               }}
               disabled={rainDay.isPending}
               className="flex-1 bg-brand-green text-white py-2 rounded-md font-medium text-sm hover:bg-brand-accent transition-colors"

@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import { moveJobsToDate } from '@/lib/rainDay'
 import type { Database } from '@/types/supabase'
 
 type Job = Database['public']['Tables']['jobs']['Row']
@@ -164,35 +165,8 @@ export function useRainDay() {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: async ({ fromDate, toDate }: { fromDate: string; toDate: string }) => {
-      // Get all scheduled jobs for the given date
-      const { data: jobs, error: fetchError } = await api
-        .from('jobs')
-        .select('id, scheduled_date, original_date')
-        .eq('scheduled_date', fromDate)
-        .eq('status', 'scheduled')
-        .is('deleted_at', null)
-      if (fetchError) throw fetchError
-      if (!jobs || jobs.length === 0) return { count: 0 }
-
-      // Bulk update each job
-      const updates = jobs.map((job: any) =>
-        api
-          .from('jobs')
-          .update({
-            scheduled_date: toDate,
-            original_date: job.original_date ?? job.scheduled_date,
-            is_rescheduled: true,
-          })
-          .eq('id', job.id)
-      )
-      // The api returns errors instead of throwing; a job that could not move (e.g. the same
-      // schedule already has a visit on the new day) must not look like it did.
-      const results = await Promise.all(updates)
-      const failed = results.find((r) => r.error)
-      if (failed?.error) throw failed.error
-      return { count: jobs.length }
-    },
+    mutationFn: ({ fromDate, toDate, jobIds }: { fromDate: string; toDate: string; jobIds?: string[] }) =>
+      moveJobsToDate(api, fromDate, toDate, jobIds),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['jobs'] })
     },

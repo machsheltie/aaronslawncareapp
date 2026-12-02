@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useAuth } from '@/components/providers/AuthProvider'
 import { useCustomers } from '@/hooks/useCustomers'
-import { useJobs, useRainDay, STATUS_OPTIONS, getServiceLabels } from '@/hooks/useJobs'
+import { useRainDayFlow } from '@/hooks/useRainDayFlow'
+import RainDayOutcome from '@/components/RainDayOutcome'
+import { useJobs, STATUS_OPTIONS, getServiceLabels } from '@/hooks/useJobs'
 import { useTodayReminders, useCompleteReminder } from '@/hooks/useReminders'
 import FollowUpForm from '@/components/FollowUpForm'
 import { useGenerateUpcomingJobs } from '@/hooks/useRecurringSchedules'
@@ -42,7 +44,7 @@ export default function Dashboard() {
   const { data: monthExpenses } = useExpenses({ month: currentMonth })
   const expenseTotal = monthExpenses?.reduce((sum, e) => sum + Number(e.amount), 0) ?? 0
 
-  const rainDay = useRainDay()
+  const rainDay = useRainDayFlow()
   const [showRainDay, setShowRainDay] = useState(false)
   const [rainDayDate, setRainDayDate] = useState('')
 
@@ -208,6 +210,10 @@ export default function Dashboard() {
           </div>
         </div>
 
+        {rainDay.outcome && (
+          <RainDayOutcome outcome={rainDay.outcome} onRetry={rainDay.retry} onDismiss={rainDay.dismiss} retrying={rainDay.isPending} />
+        )}
+
         {/* Rain Day Modal */}
         {showRainDay && (
           <div className="border-2 border-green-300 rounded-lg p-4 mb-3" style={{ backgroundColor: '#dff7df' }}>
@@ -223,16 +229,8 @@ export default function Dashboard() {
                 onClick={() => {
                   if (!rainDayDate) return
                   const today = todayInLouisville()
-                  rainDay.mutate(
-                    { fromDate: today, toDate: rainDayDate },
-                    {
-                      onSuccess: (result) => {
-                        setShowRainDay(false)
-                        const dateLabel = formatDate(rainDayDate, { weekday: 'long', month: 'long', day: 'numeric' })
-                        alert(`${result.count} job${result.count !== 1 ? 's' : ''} moved to ${dateLabel}`)
-                      },
-                    }
-                  )
+                  setShowRainDay(false)
+                  rainDay.start(today, rainDayDate)
                 }}
                 disabled={rainDay.isPending}
                 className="flex-1 bg-brand-green text-white py-2 rounded-md font-medium text-sm hover:bg-brand-accent transition-colors"

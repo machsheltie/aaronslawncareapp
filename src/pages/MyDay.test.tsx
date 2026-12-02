@@ -6,6 +6,7 @@ import type { JobWithCustomer } from '@/hooks/useJobs'
 const openInMapsApp = vi.fn()
 const updateJob = vi.fn()
 const skipMutate = vi.fn()
+const rainMutate = vi.fn()
 let jobs: JobWithCustomer[] | undefined = []
 let jobsError = false
 let jobsPaused = false
@@ -17,7 +18,7 @@ vi.mock('@/hooks/useJobs', async (importOriginal) => ({
   useUpdateJob: () => ({ mutate: updateJob, isPending: false }),
   useCreateJob: () => ({ mutateAsync: vi.fn() }),
   useRescheduleJob: () => ({ mutate: vi.fn(), isPending: false }),
-  useRainDay: () => ({ mutate: vi.fn(), isPending: false }),
+  useRainDay: () => ({ mutate: rainMutate, isPending: false }),
 }))
 vi.mock('@/hooks/useCustomers', () => ({
   useCreateCustomer: () => ({ mutateAsync: vi.fn() }),
@@ -260,5 +261,48 @@ describe('MyDay Skip and Move on a scheduled job', () => {
     renderWithProviders(<MyDay />)
     await user.click(screen.getByRole('button', { name: 'Skip' }))
     expect(refetchJobs).toHaveBeenCalled()
+  })
+})
+
+describe('MyDay Rain Day outcome', () => {
+  const ids = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix}${i + 1}`)
+  const alertSpy = vi.fn()
+
+  beforeEach(() => {
+    jobs = [quoteVisit('scheduled')]
+    jobsError = false
+    jobsPaused = false
+    rainMutate.mockReset()
+    alertSpy.mockReset()
+    vi.stubGlobal('alert', alertSpy)
+  })
+
+  async function runRainDay(result: { moved: string[]; failed: string[] }) {
+    rainMutate.mockImplementationOnce((_vars, opts) => opts.onSuccess(result))
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: 'Rain Day' }))
+    await user.click(screen.getByRole('button', { name: 'Move All Jobs' }))
+    return user
+  }
+
+  it('says how many moved and how many could not, with a Retry that re-sends only the failed ids', async () => {
+    const moved = ids('ok', 5)
+    const failed = ids('bad', 3)
+    const user = await runRainDay({ moved, failed })
+    expect(screen.getByRole('alert')).toHaveTextContent('5 jobs moved')
+    expect(screen.getByRole('alert')).toHaveTextContent("3 couldn't be moved")
+    rainMutate.mockImplementationOnce((_vars, opts) => opts.onSuccess({ moved: failed, failed: [] }))
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(rainMutate).toHaveBeenLastCalledWith(expect.objectContaining({ jobIds: failed }), expect.anything())
+    expect(screen.getByRole('status')).toHaveTextContent('8 jobs moved')
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+  })
+
+  it('shows plain success with no Retry and no window.alert when all 8 move', async () => {
+    await runRainDay({ moved: ids('ok', 8), failed: [] })
+    expect(screen.getByRole('status')).toHaveTextContent('8 jobs moved')
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+    expect(alertSpy).not.toHaveBeenCalled()
   })
 })
