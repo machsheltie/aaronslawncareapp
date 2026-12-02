@@ -4,9 +4,9 @@ import type { PhotoType } from '@/hooks/usePhotos'
 import {
   photoView,
   readyUrl,
-  markUnavailable,
+  markLoadFailed,
   resolvePhotoUrls,
-  PHOTO_UNAVAILABLE_TEXT,
+  photoProblemText,
   type PhotoUrls,
   type PhotoView,
 } from '@/lib/photoUrls'
@@ -37,7 +37,7 @@ export default function JobPhotos({ jobId }: { jobId: string }) {
   const thumbnailProps = (p: { id: string; storage_path: string }) => ({
     view: photoView(photoUrls, p.id),
     onView: () => setLightbox(readyUrl(photoUrls, p.id)),
-    onError: () => setPhotoUrls(prev => markUnavailable(prev, p.id)),
+    onError: () => setPhotoUrls(prev => markLoadFailed(prev, p.id)),
     onDelete: () => handleDelete(p.id, p.storage_path),
   })
 
@@ -204,7 +204,7 @@ function PhotoThumbnail({
   if (view.state === 'unavailable') {
     return (
       <div className="relative aspect-[4/3] bg-gray-100 border border-dashed border-gray-300 rounded-lg flex items-center justify-center p-2">
-        <p className="text-xs text-gray-500 text-center">{PHOTO_UNAVAILABLE_TEXT}</p>
+        <p className="text-xs text-gray-500 text-center">{photoProblemText(view.reason)}</p>
         <button
           onClick={onDelete}
           aria-label="Delete photo"

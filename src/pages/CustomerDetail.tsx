@@ -3,7 +3,7 @@ import { Link, useParams, useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
 import { useCustomer, useDeleteCustomer } from '@/hooks/useCustomers'
 import { useCustomerPhotos, useUploadCustomerPhoto, useUpdatePhotoNotes, useDeleteCustomerPhoto, getPhotoUrl, PHOTO_TYPES } from '@/hooks/usePhotos'
-import { photoView, readyUrl, markUnavailable, resolvePhotoUrls, PHOTO_UNAVAILABLE_TEXT, type PhotoUrls } from '@/lib/photoUrls'
+import { photoView, readyUrl, markLoadFailed, resolvePhotoUrls, photoProblemText, type PhotoUrls } from '@/lib/photoUrls'
 import type { PhotoType } from '@/hooks/usePhotos'
 import { SERVICE_TYPES, useJobs, getServiceLabels } from '@/hooks/useJobs'
 import { useCustomerServices } from '@/hooks/useCustomerServices'
@@ -552,14 +552,14 @@ function PhotoGallery({ customerId }: { customerId: string }) {
                         src={view.url}
                         alt={`${typeLabel(photo.photo_type)} photo`}
                         className="w-full h-full object-cover"
-                        onError={() => setUrls((prev) => markUnavailable(prev, photo.id))}
+                        onError={() => setUrls((prev) => markLoadFailed(prev, photo.id))}
                       />
                     )
                   }
                   if (view.state === 'unavailable') {
                     return (
                       <div className="w-full h-full border border-dashed border-gray-300 flex items-center justify-center p-4">
-                        <p className="text-sm text-gray-500 text-center">{PHOTO_UNAVAILABLE_TEXT}</p>
+                        <p className="text-sm text-gray-500 text-center">{photoProblemText(view.reason)}</p>
                       </div>
                     )
                   }
