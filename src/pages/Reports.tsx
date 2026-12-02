@@ -41,14 +41,14 @@ export default function Reports() {
   const [from, setFrom] = useState(() => firstOfMonthsAgo(5))
   const [to, setTo] = useState(() => todayInLouisville())
 
-  const { data: stats, isLoading } = useReportStats({ from, to })
+  const { data: stats, isLoading, isError, isFetching, refetch } = useReportStats({ from, to })
 
   return (
     <div>
       <h2 className="text-2xl font-bold text-gray-800 mb-1">Reports</h2>
       <div className="flex items-center justify-between mb-1">
         <p className="text-sm text-gray-500">Business performance overview</p>
-        {stats && (
+        {stats && !isError && (
           <button
             onClick={() => exportCsv(stats, from, to)}
             className="bg-brand-green text-white px-4 py-2 rounded-md text-sm font-medium hover:bg-brand-accent transition-colors"
@@ -81,7 +81,30 @@ export default function Reports() {
         </div>
       )}
 
-      {stats && (
+      {/* No stats and not loading means the request failed or is paused offline.
+          Never show zero figures for data that did not load. */}
+      {(!stats || isError) && !isLoading && (
+        <div role="alert" className="bg-red-50 border-2 border-red-300 rounded-lg p-6 text-center max-w-lg">
+          <p className="text-lg font-bold text-red-800 mb-2">
+            {isError ? "Couldn't load reports" : "No signal: couldn't load reports"}
+          </p>
+          <p className="text-base text-red-900 mb-4">
+            {isError
+              ? 'Your numbers are not gone. Check your signal, then try again.'
+              : "They'll appear when you're back online."}
+          </p>
+          <button
+            type="button"
+            disabled={isFetching}
+            onClick={() => refetch()}
+            className="min-h-11 bg-brand-green text-white font-semibold rounded-lg px-6 py-2 hover:opacity-90 transition-opacity disabled:opacity-60"
+          >
+            {isFetching ? 'Trying...' : 'Try again'}
+          </button>
+        </div>
+      )}
+
+      {stats && !isError && (
         <div className="space-y-6">
           {/* KPI Cards */}
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
