@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import type { Database } from '@/types/supabase'
 
 type Equipment = Database['public']['Tables']['equipment']['Row']
@@ -39,7 +39,7 @@ export function useEquipment() {
   return useQuery({
     queryKey: ['equipment'],
     queryFn: async () => {
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('equipment')
         .select('*')
         .order('name', { ascending: true })
@@ -54,7 +54,7 @@ export function useEquipmentDetail(id: string | undefined) {
     queryKey: ['equipment', id],
     queryFn: async () => {
       if (!id) return null
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('equipment')
         .select('*, maintenance_log(*)')
         .eq('id', id)
@@ -70,7 +70,7 @@ export function useCreateEquipment() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: async (input: EquipmentInsert) => {
-      const { data, error } = await supabase.from('equipment').insert(input).select().single()
+      const { data, error } = await api.from('equipment').insert(input).select().single()
       if (error) throw error
       return data as Equipment
     },
@@ -82,7 +82,7 @@ export function useUpdateEquipment() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: async ({ id, ...updates }: EquipmentUpdate & { id: string }) => {
-      const { data, error } = await supabase.from('equipment').update(updates).eq('id', id).select().single()
+      const { data, error } = await api.from('equipment').update(updates).eq('id', id).select().single()
       if (error) throw error
       return data as Equipment
     },
@@ -94,7 +94,7 @@ export function useLogMaintenance() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: async (input: MaintenanceInsert) => {
-      const { data, error } = await supabase.from('maintenance_log').insert(input).select().single()
+      const { data, error } = await api.from('maintenance_log').insert(input).select().single()
       if (error) throw error
       return data as MaintenanceLog
     },

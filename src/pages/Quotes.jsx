@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
-import { supabase } from "@/lib/supabase";
+import { api } from '@/lib/api'
 
 const BRAND = {
   darkGreen: "#1B5E20",
@@ -335,7 +335,7 @@ const QuoteGenerator = () => {
   useEffect(() => {
     async function loadCustomers() {
       try {
-        const { data, error } = await supabase
+        const { data, error } = await api
           .from("customers")
           .select("id, name, property_address, property_city, property_state, property_zip, phone, email")
           .is("deleted_at", null)
@@ -541,10 +541,10 @@ const QuoteGenerator = () => {
 
     if (savedId) {
       // Update existing
-      await supabase.from("quotes").update(payload).eq("id", savedId);
+      await api.from("quotes").update(payload).eq("id", savedId);
     } else {
       // Insert new
-      const { data } = await supabase.from("quotes").insert(payload).select("id").single();
+      const { data } = await api.from("quotes").insert(payload).select("id").single();
       if (data) setSavedId(data.id);
     }
   };

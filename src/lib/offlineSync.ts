@@ -1,5 +1,5 @@
 import { db } from './offlineDb'
-import { supabase } from './supabase'
+import { api } from '@/lib/api'
 
 /** Process all queued offline actions. Call this when connectivity is restored. */
 export async function syncOfflineQueue(): Promise<{ synced: number; failed: number }> {
@@ -34,7 +34,7 @@ async function processAction(
   payload: Record<string, unknown>
 ) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const from = (supabase as any).from(table)
+  const from = api.from(table)
 
   switch (action) {
     case 'insert': {

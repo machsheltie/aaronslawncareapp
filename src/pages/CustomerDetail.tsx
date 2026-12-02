@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import { useCustomer, useDeleteCustomer } from '@/hooks/useCustomers'
 import { useCustomerPhotos, useUploadCustomerPhoto, useUpdatePhotoNotes, useDeleteCustomerPhoto, getPhotoUrl, PHOTO_TYPES } from '@/hooks/usePhotos'
 import type { PhotoType } from '@/hooks/usePhotos'
@@ -349,7 +349,7 @@ function CustomerDocs({ customerId }: { customerId: string }) {
 
   useEffect(() => {
     async function loadQuotes() {
-      const { data } = await supabase
+      const { data } = await api
         .from('quotes')
         .select('*')
         .eq('customer_id', customerId)

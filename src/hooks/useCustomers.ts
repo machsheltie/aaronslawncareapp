@@ -1,6 +1,12 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { supabase } from '@/lib/supabase'
+import { api, type OrFilter } from '@/lib/api'
 import type { Database } from '@/types/supabase'
+
+/** ilike filters over name, phone and address; `\`, `%` and `_` are escaped so they match literally. */
+export function customerSearchFilters(search: string): OrFilter[] {
+  const value = `%${search.replace(/[\\%_]/g, '\\$&')}%`
+  return ['name', 'phone', 'property_address'].map((col) => ({ col, op: 'ilike' as const, value }))
+}
 
 type Customer = Database['public']['Tables']['customers']['Row']
 type CustomerInsert = Database['public']['Tables']['customers']['Insert']
@@ -10,14 +16,14 @@ export function useCustomers(search?: string) {
   return useQuery({
     queryKey: ['customers', search],
     queryFn: async () => {
-      let query = supabase
+      let query = api
         .from('customers')
         .select('*')
         .is('deleted_at', null)
         .order('name')
 
       if (search) {
-        query = query.or(`name.ilike.%${search}%,phone.ilike.%${search}%,property_address.ilike.%${search}%`)
+        query = query.or(customerSearchFilters(search))
       }
 
       const { data, error } = await query
@@ -32,7 +38,7 @@ export function useCustomer(id: string | undefined) {
     queryKey: ['customers', id],
     queryFn: async () => {
       if (!id) return null
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('customers')
         .select('*')
         .eq('id', id)
@@ -49,7 +55,7 @@ export function useCreateCustomer() {
 
   return useMutation({
     mutationFn: async (customer: CustomerInsert) => {
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('customers')
         .insert(customer)
         .select()
@@ -68,7 +74,7 @@ export function useUpdateCustomer() {
 
   return useMutation({
     mutationFn: async ({ id, ...updates }: CustomerUpdate & { id: string }) => {
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('customers')
         .update(updates)
         .eq('id', id)
@@ -90,7 +96,7 @@ export function useDeleteCustomer() {
   return useMutation({
     mutationFn: async (id: string) => {
       // Soft delete
-      const { error } = await supabase
+      const { error } = await api
         .from('customers')
         .update({ deleted_at: new Date().toISOString(), is_active: false })
         .eq('id', id)

@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import type { Database } from '@/types/supabase'
 
 type Comm = Database['public']['Tables']['customer_communications']['Row']
@@ -9,7 +9,7 @@ export function useCustomerComms(customerId: string | undefined) {
     queryKey: ['customer_comms', customerId],
     queryFn: async () => {
       if (!customerId) return []
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('customer_communications')
         .select('*')
         .eq('customer_id', customerId)
@@ -26,7 +26,7 @@ export function useAddComm() {
 
   return useMutation({
     mutationFn: async (input: { customer_id: string; note: string }) => {
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('customer_communications')
         .insert({
           customer_id: input.customer_id,
@@ -50,7 +50,7 @@ export function useDeleteComm() {
 
   return useMutation({
     mutationFn: async ({ id, customerId }: { id: string; customerId: string }) => {
-      const { error } = await supabase
+      const { error } = await api
         .from('customer_communications')
         .delete()
         .eq('id', id)

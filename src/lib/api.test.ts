@@ -200,3 +200,83 @@ describe('api query client', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 })
+
+describe('api storage and functions', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+  beforeEach(() => {
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('upload POSTs the raw body with the file type', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { data: { path: 'j1/1-before.jpg' } }))
+    const blob = new Blob(['x'], { type: 'image/jpeg' })
+    const res = await api.storage.from('job-photos').upload('j1/1-before.jpg', blob)
+    expect(res).toEqual({ data: { path: 'j1/1-before.jpg' }, error: null })
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/storage/upload?bucket=job-photos&path=j1%2F1-before.jpg')
+    expect(init.method).toBe('POST')
+    expect(init.body).toBe(blob)
+    expect(init.headers['content-type']).toBe('image/jpeg')
+  })
+
+  it('upload rejects oversized files client-side without calling fetch', async () => {
+    const big = { size: 6_000_001, type: 'image/jpeg' } as Blob
+    const res = await api.storage.from('receipts').upload('a.jpg', big)
+    expect(res.data).toBeNull()
+    expect((res.error as ApiError).code).toBe('FILE_TOO_LARGE')
+    expect(res.error?.message).toBe('Photo is too large to upload (max 6 MB).')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('upload returns server errors', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(404, { error: { code: 'NOT_FOUND', message: 'nope' } }))
+    const res = await api.storage.from('job-photos').upload('a', new Blob(['x'], { type: 'image/png' }))
+    expect(res.data).toBeNull()
+    expect((res.error as ApiError).code).toBe('NOT_FOUND')
+  })
+
+  it('createSignedUrl posts bucket, path, expiresIn', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { data: { signedUrl: 'https://s/x' } }))
+    const res = await api.storage.from('job-photos').createSignedUrl('j/a.jpg', 3600)
+    expect(res).toEqual({ data: { signedUrl: 'https://s/x' }, error: null })
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/storage/sign')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ bucket: 'job-photos', path: 'j/a.jpg', expiresIn: 3600 })
+  })
+
+  it('remove posts bucket and paths', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { data: null }))
+    const res = await api.storage.from('job-photos').remove(['a', 'b'])
+    expect(res.error).toBeNull()
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/storage/remove')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ bucket: 'job-photos', paths: ['a', 'b'] })
+  })
+
+  it('functions.invoke maps names to stripe routes and returns data', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { clientSecret: 'cs' }))
+    const res = await api.functions.invoke('create-payment-intent', { body: { invoiceId: 'i' } })
+    expect(res).toEqual({ data: { clientSecret: 'cs' }, error: null })
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/stripe/create-payment-intent')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ invoiceId: 'i' })
+  })
+
+  it('functions.invoke non-2xx gives error with readable raw Response context', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(400, { error: 'bad phone' }))
+    const res = await api.functions.invoke('send-invoice-sms', { body: { a: 1 } })
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/stripe/send-invoice')
+    expect(res.data).toBeNull()
+    const err = res.error as ApiError
+    expect(err.status).toBe(400)
+    expect(await err.context!.text()).toBe('{"error":"bad phone"}')
+  })
+
+  it('functions.invoke rejects unknown function names', async () => {
+    const res = await api.functions.invoke('nope', { body: {} })
+    expect(res.data).toBeNull()
+    expect(res.error).toBeTruthy()
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+})

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Elements, PaymentElement, useStripe, useElements } from '@stripe/react-stripe-js'
 import { stripePromise } from '@/lib/stripe'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import type { InvoiceWithCustomer } from '@/hooks/useInvoices'
 
 type PaymentMethod = 'card' | 'us_bank_account'
@@ -24,7 +24,7 @@ export default function PaymentForm({ invoice, onSuccess }: { invoice: InvoiceWi
     setLoading(true)
     setError(null)
     try {
-      const { data, error: fnError } = await supabase.functions.invoke('create-payment-intent', {
+      const { data, error: fnError } = await api.functions.invoke('create-payment-intent', {
         body: { invoiceId: invoice.id, paymentMethodType: paymentMethod },
       })
       if (fnError) throw fnError

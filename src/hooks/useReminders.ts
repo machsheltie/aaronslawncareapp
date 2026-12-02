@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import type { Database } from '@/types/supabase'
 
 type Reminder = Database['public']['Tables']['follow_up_reminders']['Row']
@@ -21,7 +21,7 @@ export function useTodayReminders() {
     queryKey: ['reminders', 'today', today],
     queryFn: async () => {
       // Get all incomplete reminders (overdue + today + upcoming)
-      const { data: pending, error: e1 } = await supabase
+      const { data: pending, error: e1 } = await api
         .from('follow_up_reminders')
         .select('*, customers(name, phone)')
         .eq('is_completed', false)
@@ -29,7 +29,7 @@ export function useTodayReminders() {
       if (e1) throw e1
 
       // Get reminders completed today
-      const { data: completed, error: e2 } = await supabase
+      const { data: completed, error: e2 } = await api
         .from('follow_up_reminders')
         .select('*, customers(name, phone)')
         .eq('is_completed', true)
@@ -47,7 +47,7 @@ export function useCreateReminder() {
 
   return useMutation({
     mutationFn: async (input: ReminderInsert) => {
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('follow_up_reminders')
         .insert(input)
         .select('*, customers(name, phone)')
@@ -66,7 +66,7 @@ export function useCompleteReminder() {
 
   return useMutation({
     mutationFn: async (id: string) => {
-      const { error } = await supabase
+      const { error } = await api
         .from('follow_up_reminders')
         .update({ is_completed: true, completed_at: new Date().toISOString() })
         .eq('id', id)

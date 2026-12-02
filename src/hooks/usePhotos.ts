@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import { compressImage } from '@/lib/compressImage'
 import type { Database } from '@/types/supabase'
 
@@ -18,7 +18,7 @@ export function usePhotos(jobId: string | undefined) {
     queryKey: ['photos', jobId],
     queryFn: async () => {
       if (!jobId) return []
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('photos')
         .select('*')
         .eq('job_id', jobId)
@@ -52,7 +52,7 @@ export function useUploadPhoto() {
       const path = `${jobId}/${Date.now()}-${photoType}.${ext}`
 
       // Upload to Supabase Storage
-      const { error: uploadError } = await supabase.storage
+      const { error: uploadError } = await api.storage
         .from('job-photos')
         .upload(path, compressed, {
           cacheControl: '3600',
@@ -61,7 +61,7 @@ export function useUploadPhoto() {
       if (uploadError) throw uploadError
 
       // Insert photo record
-      const { data, error: insertError } = await supabase
+      const { data, error: insertError } = await api
         .from('photos')
         .insert({
           job_id: jobId,
@@ -99,7 +99,7 @@ export function useUploadCustomerPhoto() {
       const ext = compressed.name.split('.').pop() || 'jpg'
       const path = `customers/${customerId}/${Date.now()}-${photoType}.${ext}`
 
-      const { error: uploadError } = await supabase.storage
+      const { error: uploadError } = await api.storage
         .from('job-photos')
         .upload(path, compressed, {
           cacheControl: '3600',
@@ -107,7 +107,7 @@ export function useUploadCustomerPhoto() {
         })
       if (uploadError) throw uploadError
 
-      const { data, error: insertError } = await supabase
+      const { data, error: insertError } = await api
         .from('photos')
         .insert({
           customer_id: customerId,
@@ -133,7 +133,7 @@ export function useUpdatePhotoNotes() {
 
   return useMutation({
     mutationFn: async ({ id, notes }: { id: string; notes: string | null }) => {
-      const { error } = await supabase
+      const { error } = await api
         .from('photos')
         .update({ notes })
         .eq('id', id)
@@ -152,8 +152,8 @@ export function useDeleteCustomerPhoto() {
 
   return useMutation({
     mutationFn: async ({ id, customerId, storagePath }: { id: string; customerId: string; storagePath: string }) => {
-      await supabase.storage.from('job-photos').remove([storagePath])
-      const { error } = await supabase
+      await api.storage.from('job-photos').remove([storagePath])
+      const { error } = await api
         .from('photos')
         .update({ deleted_at: new Date().toISOString() })
         .eq('id', id)
@@ -172,9 +172,9 @@ export function useDeletePhoto() {
   return useMutation({
     mutationFn: async ({ id, jobId, storagePath }: { id: string; jobId: string; storagePath: string }) => {
       // Remove from storage
-      await supabase.storage.from('job-photos').remove([storagePath])
+      await api.storage.from('job-photos').remove([storagePath])
       // Soft delete record
-      const { error } = await supabase
+      const { error } = await api
         .from('photos')
         .update({ deleted_at: new Date().toISOString() })
         .eq('id', id)
@@ -195,7 +195,7 @@ export function useCustomerPhotos(customerId: string | undefined) {
       if (!customerId) return []
 
       // Get photos directly linked to customer
-      const { data: directPhotos, error: e1 } = await supabase
+      const { data: directPhotos, error: e1 } = await api
         .from('photos')
         .select('*, jobs(service_type, scheduled_date)')
         .eq('customer_id', customerId)
@@ -204,7 +204,7 @@ export function useCustomerPhotos(customerId: string | undefined) {
       if (e1) throw e1
 
       // Get photos linked via jobs (for backwards compat)
-      const { data: jobs, error: jobsError } = await supabase
+      const { data: jobs, error: jobsError } = await api
         .from('jobs')
         .select('id')
         .eq('customer_id', customerId)
@@ -213,9 +213,9 @@ export function useCustomerPhotos(customerId: string | undefined) {
 
       if (!jobs || jobs.length === 0) return (directPhotos ?? []) as (Photo & { jobs: { service_type: string; scheduled_date: string } | null })[]
 
-      const jobIds = jobs.map(j => j.id)
+      const jobIds = jobs.map((j: any) => j.id)
 
-      const { data: jobPhotos, error: e2 } = await supabase
+      const { data: jobPhotos, error: e2 } = await api
         .from('photos')
         .select('*, jobs(service_type, scheduled_date)')
         .in('job_id', jobIds)
@@ -241,7 +241,7 @@ export function useCustomerPhotos(customerId: string | undefined) {
 
 /** Get a signed URL for a photo (valid 1 hour) */
 export async function getPhotoUrl(storagePath: string): Promise<string> {
-  const { data, error } = await supabase.storage
+  const { data, error } = await api.storage
     .from('job-photos')
     .createSignedUrl(storagePath, 3600)
   if (error) throw error

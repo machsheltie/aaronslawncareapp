@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import type { Database } from '@/types/supabase'
 
 type Invoice = Database['public']['Tables']['invoices']['Row']
@@ -21,7 +21,7 @@ export function useInvoices(filters?: { status?: string; customerId?: string }) 
   return useQuery({
     queryKey: ['invoices', filters],
     queryFn: async () => {
-      let query = supabase
+      let query = api
         .from('invoices')
         .select('*, customers(name, email, phone)')
         .is('deleted_at', null)
@@ -42,7 +42,7 @@ export function useInvoice(id: string | undefined) {
     queryKey: ['invoices', id],
     queryFn: async () => {
       if (!id) return null
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('invoices')
         .select('*, customers(name, email, phone, property_address)')
         .eq('id', id)
@@ -59,7 +59,7 @@ async function getNextInvoiceNumber(): Promise<string> {
   const today = new Date().toISOString().split('T')[0].replace(/-/g, '')
   const prefix = `INV-${today}`
 
-  const { data } = await supabase
+  const { data } = await api
     .from('invoices')
     .select('invoice_number')
     .like('invoice_number', `${prefix}%`)
@@ -103,7 +103,7 @@ export function useCreateInvoice() {
         notes: input.notes || null,
       }
 
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('invoices')
         .insert(invoice)
         .select('*, customers(name, email, phone)')
@@ -131,7 +131,7 @@ export function useUpdateInvoiceStatus() {
       if (status === 'paid') {
         updates.paid_at = new Date().toISOString()
         // Get the invoice total to set amount_paid
-        const { data: invoice } = await supabase
+        const { data: invoice } = await api
           .from('invoices')
           .select('total')
           .eq('id', id)
@@ -139,7 +139,7 @@ export function useUpdateInvoiceStatus() {
         if (invoice) updates.amount_paid = invoice.total
       }
 
-      const { error } = await supabase
+      const { error } = await api
         .from('invoices')
         .update(updates)
         .eq('id', id)
@@ -177,10 +177,10 @@ export function useCreateStripeInvoice() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: async (input: CreateStripeInvoiceInput): Promise<CreateStripeInvoiceResult> => {
-      const { data, error } = await supabase.functions.invoke('send-invoice-sms', {
+      const { data, error } = await api.functions.invoke('send-invoice-sms', {
         body: input,
       })
-      // When the edge function returns a non-2xx, supabase-js surfaces a
+      // When the edge function returns a non-2xx, api-js surfaces a
       // FunctionsHttpError with a generic message and stashes the raw
       // Response on `error.context`. Parse the body so the user sees the
       // real failure (Stripe rejection, missing customer, etc.) instead of
@@ -216,7 +216,7 @@ export function useDeleteInvoice() {
 
   return useMutation({
     mutationFn: async (id: string) => {
-      const { error } = await supabase
+      const { error } = await api
         .from('invoices')
         .update({ deleted_at: new Date().toISOString() })
         .eq('id', id)

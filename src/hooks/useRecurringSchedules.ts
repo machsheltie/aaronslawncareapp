@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import type { Database } from '@/types/supabase'
 
 type RecurringSchedule = Database['public']['Tables']['recurring_schedules']['Row']
@@ -20,7 +20,7 @@ export function useRecurringSchedules() {
   return useQuery({
     queryKey: ['recurring_schedules'],
     queryFn: async () => {
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('recurring_schedules')
         .select('*, customers(name, property_address)')
         .order('created_at', { ascending: false })
@@ -35,7 +35,7 @@ export function useCreateRecurringSchedule() {
 
   return useMutation({
     mutationFn: async (schedule: RecurringInsert) => {
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('recurring_schedules')
         .insert(schedule)
         .select()
@@ -63,7 +63,7 @@ export function usePauseSchedule() {
         ? { paused_at: new Date().toISOString(), pause_reason: reason || null, is_active: false }
         : { paused_at: null, pause_reason: null, is_active: true }
 
-      const { error } = await supabase
+      const { error } = await api
         .from('recurring_schedules')
         .update(updates)
         .eq('id', id)
@@ -71,7 +71,7 @@ export function usePauseSchedule() {
 
       // If unpausing, regenerate upcoming jobs
       if (!pause) {
-        const { data: schedule } = await supabase
+        const { data: schedule } = await api
           .from('recurring_schedules')
           .select('*')
           .eq('id', id)
@@ -92,13 +92,13 @@ export function useSkipWeek() {
   return useMutation({
     mutationFn: async ({ scheduleId, skipDate, reason }: { scheduleId: string; skipDate: string; reason?: string }) => {
       // Add skip record
-      const { error: skipError } = await supabase
+      const { error: skipError } = await api
         .from('schedule_skips')
         .insert({ recurring_schedule_id: scheduleId, skip_date: skipDate, reason: reason || null })
       if (skipError) throw skipError
 
       // Cancel the job for that date if it exists
-      const { error: jobError } = await supabase
+      const { error: jobError } = await api
         .from('jobs')
         .update({ status: 'cancelled', notes: `Skipped: ${reason || 'No reason given'}` })
         .eq('recurring_schedule_id', scheduleId)
@@ -121,7 +121,7 @@ export function useDeleteRecurringSchedule() {
       if (cancelFutureJobs) {
         // Cancel all future scheduled jobs for this recurring schedule
         const today = new Date().toISOString().split('T')[0]
-        await supabase
+        await api
           .from('jobs')
           .update({ status: 'cancelled' })
           .eq('recurring_schedule_id', id)
@@ -129,7 +129,7 @@ export function useDeleteRecurringSchedule() {
           .gte('scheduled_date', today)
       }
 
-      const { error } = await supabase
+      const { error } = await api
         .from('recurring_schedules')
         .delete()
         .eq('id', id)
@@ -146,14 +146,14 @@ export function useDeleteRecurringSchedule() {
 async function generateJobsForSchedule(schedule: RecurringSchedule) {
   if (schedule.frequency === 'one_time') {
     // Just create a single job
-    const { data: existing } = await supabase
+    const { data: existing } = await api
       .from('jobs')
       .select('id')
       .eq('recurring_schedule_id', schedule.id)
       .limit(1)
 
     if (!existing || existing.length === 0) {
-      await supabase.from('jobs').insert({
+      await api.from('jobs').insert({
         customer_id: schedule.customer_id,
         service_type: schedule.service_type,
         scheduled_date: schedule.start_date,
@@ -168,11 +168,11 @@ async function generateJobsForSchedule(schedule: RecurringSchedule) {
   }
 
   // Get skip dates for this schedule
-  const { data: skips } = await supabase
+  const { data: skips } = await api
     .from('schedule_skips')
     .select('skip_date')
     .eq('recurring_schedule_id', schedule.id)
-  const skipDates = new Set((skips ?? []).map(s => s.skip_date))
+  const skipDates = new Set((skips ?? []).map((s: any) => s.skip_date))
 
   // Calculate dates for the next 4 weeks
   const today = new Date()
@@ -230,23 +230,23 @@ async function generateJobsForSchedule(schedule: RecurringSchedule) {
 
   // Check for existing jobs to avoid duplicates
   const dates = jobsToCreate.map(j => j.scheduled_date)
-  const { data: existing } = await supabase
+  const { data: existing } = await api
     .from('jobs')
     .select('scheduled_date')
     .eq('recurring_schedule_id', schedule.id)
     .in('scheduled_date', dates)
     .neq('status', 'cancelled')
 
-  const existingDates = new Set((existing ?? []).map(j => j.scheduled_date))
+  const existingDates = new Set((existing ?? []).map((j: any) => j.scheduled_date))
   const newJobs = jobsToCreate.filter(j => !existingDates.has(j.scheduled_date))
 
   if (newJobs.length > 0) {
-    await supabase.from('jobs').insert(newJobs)
+    await api.from('jobs').insert(newJobs)
   }
 
   // Update last_generated_date
   const lastDate = dates[dates.length - 1]
-  await supabase
+  await api
     .from('recurring_schedules')
     .update({ last_generated_date: lastDate })
     .eq('id', schedule.id)
@@ -272,7 +272,7 @@ export function useGenerateUpcomingJobs() {
 
   return useMutation({
     mutationFn: async () => {
-      const { data: schedules } = await supabase
+      const { data: schedules } = await api
         .from('recurring_schedules')
         .select('*')
         .eq('is_active', true)

@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import type { Database } from '@/types/supabase'
 
 type Job = Database['public']['Tables']['jobs']['Row']
@@ -33,7 +33,7 @@ export function useJobs(filters?: { date?: string; status?: string; customerId?:
   return useQuery({
     queryKey: ['jobs', filters],
     queryFn: async () => {
-      let query = supabase
+      let query = api
         .from('jobs')
         .select('*, customers(name, property_address, property_city, property_state, property_zip, phone, email)')
         .is('deleted_at', null)
@@ -62,7 +62,7 @@ export function useJob(id: string | undefined) {
     queryKey: ['jobs', id],
     queryFn: async () => {
       if (!id) return null
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('jobs')
         .select('*, customers(name, property_address, phone)')
         .eq('id', id)
@@ -79,7 +79,7 @@ export function useCreateJob() {
 
   return useMutation({
     mutationFn: async (job: JobInsert) => {
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('jobs')
         .insert(job)
         .select('*, customers(name, property_address, property_city, property_state, property_zip, phone, email)')
@@ -98,7 +98,7 @@ export function useUpdateJob() {
 
   return useMutation({
     mutationFn: async ({ id, ...updates }: JobUpdate & { id: string }) => {
-      const { data, error } = await supabase
+      const { data, error } = await api
         .from('jobs')
         .update(updates)
         .eq('id', id)
@@ -119,7 +119,7 @@ export function useDeleteJob() {
 
   return useMutation({
     mutationFn: async (id: string) => {
-      const { error } = await supabase
+      const { error } = await api
         .from('jobs')
         .update({ deleted_at: new Date().toISOString() })
         .eq('id', id)
@@ -137,14 +137,14 @@ export function useRescheduleJob() {
   return useMutation({
     mutationFn: async ({ jobId, newDate }: { jobId: string; newDate: string }) => {
       // First get the current job to save original_date
-      const { data: job, error: fetchError } = await supabase
+      const { data: job, error: fetchError } = await api
         .from('jobs')
         .select('scheduled_date, original_date')
         .eq('id', jobId)
         .single()
       if (fetchError) throw fetchError
 
-      const { error } = await supabase
+      const { error } = await api
         .from('jobs')
         .update({
           scheduled_date: newDate,
@@ -166,7 +166,7 @@ export function useRainDay() {
   return useMutation({
     mutationFn: async ({ fromDate, toDate }: { fromDate: string; toDate: string }) => {
       // Get all scheduled jobs for the given date
-      const { data: jobs, error: fetchError } = await supabase
+      const { data: jobs, error: fetchError } = await api
         .from('jobs')
         .select('id, scheduled_date, original_date')
         .eq('scheduled_date', fromDate)
@@ -176,8 +176,8 @@ export function useRainDay() {
       if (!jobs || jobs.length === 0) return { count: 0 }
 
       // Bulk update each job
-      const updates = jobs.map((job) =>
-        supabase
+      const updates = jobs.map((job: any) =>
+        api
           .from('jobs')
           .update({
             scheduled_date: toDate,

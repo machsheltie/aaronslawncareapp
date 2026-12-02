@@ -207,8 +207,81 @@ class QueryBuilder implements PromiseLike<QueryResult> {
   }
 }
 
+const MAX_UPLOAD_BYTES = 6_000_000
+
+const FUNCTION_ROUTES: Record<string, string> = {
+  'create-payment-intent': '/api/stripe/create-payment-intent',
+  'send-invoice-sms': '/api/stripe/send-invoice'
+}
+
+function asError(e: unknown): Error {
+  return e instanceof Error ? e : new Error(String(e))
+}
+
+async function postJson(path: string, body: unknown): Promise<QueryResult> {
+  try {
+    const res = await apiFetch(path, { method: 'POST', body: JSON.stringify(body) })
+    if (!res.ok) return { data: null, error: await toApiError(res) }
+    const json = await res.json()
+    return { data: json?.data ?? null, error: null }
+  } catch (e) {
+    return { data: null, error: asError(e) }
+  }
+}
+
+const storage = {
+  from(bucket: string) {
+    return {
+      async upload(path: string, file: Blob, _opts?: unknown): Promise<QueryResult> {
+        if (file.size > MAX_UPLOAD_BYTES) {
+          return {
+            data: null,
+            error: new ApiError('Photo is too large to upload (max 6 MB).', 'FILE_TOO_LARGE', 413)
+          }
+        }
+        try {
+          const qs = `bucket=${encodeURIComponent(bucket)}&path=${encodeURIComponent(path)}`
+          const res = await apiFetch(`/api/storage/upload?${qs}`, {
+            method: 'POST',
+            body: file,
+            headers: { 'Content-Type': file.type || 'application/octet-stream' }
+          })
+          if (!res.ok) return { data: null, error: await toApiError(res) }
+          const json = await res.json()
+          return { data: json?.data ?? null, error: null }
+        } catch (e) {
+          return { data: null, error: asError(e) }
+        }
+      },
+      remove(paths: string[]): Promise<QueryResult> {
+        return postJson('/api/storage/remove', { bucket, paths })
+      },
+      createSignedUrl(path: string, expiresIn: number): Promise<QueryResult> {
+        return postJson('/api/storage/sign', { bucket, path, expiresIn })
+      }
+    }
+  }
+}
+
+const functions = {
+  /** Mimics supabase.functions.invoke: raw 2xx JSON as `data`; non-2xx as ApiError with the raw Response in `context`. */
+  async invoke(name: string, opts: { body?: unknown } = {}): Promise<QueryResult> {
+    const route = FUNCTION_ROUTES[name]
+    if (!route) return { data: null, error: new Error(`Unknown function: ${name}`) }
+    try {
+      const res = await apiFetch(route, { method: 'POST', body: JSON.stringify(opts.body ?? {}) })
+      if (!res.ok) return { data: null, error: await toApiError(res) }
+      return { data: await res.json(), error: null }
+    } catch (e) {
+      return { data: null, error: asError(e) }
+    }
+  }
+}
+
 export const api = {
   from(table: string): QueryBuilder {
     return new QueryBuilder(table)
-  }
+  },
+  storage,
+  functions
 }

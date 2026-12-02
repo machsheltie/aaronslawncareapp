@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import { queueOfflineAction } from '@/lib/offlineDb'
 
 /**
@@ -22,7 +22,7 @@ export function useOfflineAwareMutation<T extends Record<string, unknown>>(
       }
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const from = (supabase as any).from(table)
+      const from = api.from(table)
 
       try {
         let result

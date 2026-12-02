@@ -4,7 +4,7 @@ import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { useExpenses, useCreateExpense, useUpdateExpense, useDeleteExpense, EXPENSE_CATEGORIES } from '@/hooks/useExpenses'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import { compressImage } from '@/lib/compressImage'
 
 const expenseSchema = z.object({
@@ -62,7 +62,7 @@ export default function ExpenseForm() {
       const compressed = await compressImage(receiptFile)
       const ext = compressed.name.split('.').pop() ?? 'jpg'
       const path = `receipts/${Date.now()}.${ext}`
-      const { error } = await supabase.storage.from('receipts').upload(path, compressed)
+      const { error } = await api.storage.from('receipts').upload(path, compressed)
       if (error) throw error
       return path
     } finally {

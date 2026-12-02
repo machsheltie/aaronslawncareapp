@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { supabase } from '@/lib/supabase'
+import { api } from '@/lib/api'
 import type { Database } from '@/types/supabase'
 
 type Expense = Database['public']['Tables']['expenses']['Row']
@@ -24,7 +24,7 @@ export function useExpenses(filters?: { category?: string; month?: string }) {
   return useQuery({
     queryKey: ['expenses', filters],
     queryFn: async () => {
-      let query = supabase
+      let query = api
         .from('expenses')
         .select('*')
         .order('date', { ascending: false })
@@ -48,7 +48,7 @@ export function useCreateExpense() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: async (input: ExpenseInsert) => {
-      const { data, error } = await supabase.from('expenses').insert(input).select().single()
+      const { data, error } = await api.from('expenses').insert(input).select().single()
       if (error) throw error
       return data as Expense
     },
@@ -60,7 +60,7 @@ export function useUpdateExpense() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: async ({ id, ...updates }: ExpenseUpdate & { id: string }) => {
-      const { data, error } = await supabase.from('expenses').update(updates).eq('id', id).select().single()
+      const { data, error } = await api.from('expenses').update(updates).eq('id', id).select().single()
       if (error) throw error
       return data as Expense
     },
@@ -72,7 +72,7 @@ export function useDeleteExpense() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: async (id: string) => {
-      const { error } = await supabase.from('expenses').delete().eq('id', id)
+      const { error } = await api.from('expenses').delete().eq('id', id)
       if (error) throw error
     },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['expenses'] }),
