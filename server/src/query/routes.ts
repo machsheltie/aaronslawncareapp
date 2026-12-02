@@ -40,6 +40,17 @@ export function registerQueryRoutes(r: Router, deps: { db: Db; schema: Schema })
         throw new HttpError(503, 'DB_UNAVAILABLE', 'Database unavailable');
       }
 
+      if (compiled.shape === 'bulk') {
+        const n = Number(rows[0]?.n ?? 0);
+        if (n > compiled.maxRows) {
+          throw new HttpError(
+            400,
+            'BULK_UPDATE_TOO_MANY',
+            `This update would change more than ${compiled.maxRows} rows, so nothing was changed`,
+          );
+        }
+        return { status: 200, json: { data: null } };
+      }
       if (compiled.shape === 'count') return { status: 200, json: { data: null, count: rows[0]?.count ?? 0 } };
       if (q.action !== 'select' && q.returning === undefined) return { status: 200, json: { data: null } };
       if (q.single === undefined) return { status: 200, json: { data: rows } };

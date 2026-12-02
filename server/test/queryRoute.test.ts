@@ -166,7 +166,16 @@ test('mutations without returning give data null; filters, in, count', async () 
   const count = await query({ table: 'customers', action: 'select', count: 'exact', head: true, filters: [{ col: 'name', op: 'in', value: ['A', 'B'] }] });
   assert.deepEqual(count, { status: 200, json: { data: null, count: 2 } });
 
-  const upd = await query({ table: 'customers', action: 'update', values: { phone: '9' }, filters: [{ col: 'phone', op: 'is', value: null }], returning: 'name' });
+  // An update must name its rows by id (alc-qts); other filters beside it only narrow the set.
+  const all = await query({ table: 'customers', action: 'select', select: 'id' });
+  const ids = (all.json.data as { id: string }[]).map((r) => r.id);
+  const upd = await query({
+    table: 'customers',
+    action: 'update',
+    values: { phone: '9' },
+    filters: [{ col: 'id', op: 'in', value: ids }, { col: 'phone', op: 'is', value: null }],
+    returning: 'name',
+  });
   assert.deepEqual(
     (upd.json.data as { name: string }[]).map((r) => r.name).sort(),
     ['A', 'C'],

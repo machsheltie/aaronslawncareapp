@@ -25,7 +25,11 @@ export type QueryRequest = {
   onConflict?: 'ignore';
 };
 
-export type CompiledQuery = { text: string; values: unknown[]; shape: 'rows' | 'count' };
+// 'bulk' is an allow-listed bulk update: one row { n } holding how many rows matched (counted up
+// to maxRows + 1). When n > maxRows the update changed nothing and the route refuses it.
+export type CompiledQuery =
+  | { text: string; values: unknown[]; shape: 'rows' | 'count' }
+  | { text: string; values: unknown[]; shape: 'bulk'; maxRows: number };
 
 // Identifiers reach SQL only after an exact allow-list match AND this pattern,
 // so wrapping in double quotes (and using them as string-literal keys) can never break out.
@@ -207,15 +211,17 @@ function withReturning(stmt: string, q: Record<string, unknown>, schema: Schema,
   return `${stmt} returning ` + node.cols.map((c) => col(schema, table, c)).join(', ');
 }
 
-// A delete through /api/query must name its rows by primary key: a top-level `id eq` or `id in`
-// filter. Top-level filters are ANDed, so any other filter beside it can only narrow the set; a
-// filter that matches every row (id-less, like '%', neq, not, or) can never be what limits a delete.
-// Bulk deletes belong server-side, not in this endpoint.
-const DELETE_MAX_IDS = 100;
+// A delete or update through /api/query must name its rows by primary key: a top-level `id eq` or
+// `id in` filter. Top-level filters are ANDed, so any other filter beside it can only narrow the set;
+// a filter that matches every row (id-less, like '%', neq, not, or) can never be what limits it.
+// Bulk deletes belong server-side, not in this endpoint. Bulk updates are allowed only in the
+// shapes listed in BULK_UPDATES below.
+const MAX_IDS = 100;
 
-function requireDeleteById(filters: unknown[]): void {
+// The top-level `id eq` / `id in` filter, if there is one.
+function idFilter(filters: unknown[]): Record<string, unknown> | undefined {
   // `not`/`or` win over col/op in compileFilter, so an object carrying either is not an id filter.
-  const byId = filters.find(
+  return filters.find(
     (f) =>
       isObject(f) &&
       !Object.hasOwn(f, 'not') &&
@@ -223,10 +229,65 @@ function requireDeleteById(filters: unknown[]): void {
       f.col === 'id' &&
       (f.op === 'eq' || f.op === 'in'),
   ) as Record<string, unknown> | undefined;
-  if (!byId) fail('DELETE_NEEDS_ID', 'delete must filter by id (id eq, or id in)');
-  if (byId!.op === 'in' && Array.isArray(byId!.value) && byId!.value.length > DELETE_MAX_IDS) {
-    fail('DELETE_TOO_MANY', `delete takes at most ${DELETE_MAX_IDS} ids at a time`);
+}
+
+const tooManyIds = (f: Record<string, unknown>) => f.op === 'in' && Array.isArray(f.value) && f.value.length > MAX_IDS;
+
+function requireDeleteById(filters: unknown[]): void {
+  const byId = idFilter(filters);
+  if (!byId) return fail('DELETE_NEEDS_ID', 'delete must filter by id (id eq, or id in)');
+  if (tooManyIds(byId)) fail('DELETE_TOO_MANY', `delete takes at most ${MAX_IDS} ids at a time`);
+}
+
+// The bulk updates the app sends (alc-qts). Anything else must filter by id. A rule matches when
+// the update sets only `set` columns (a pinned column must be set, to exactly that value) and carries every
+// `where` column as a top-level `col eq <string or number>` filter (a pinned value must match).
+// Other top-level filters are allowed: they are ANDed, so they can only narrow the rows.
+// ANY means "any string or number" (a filter) or "any value" (a set column).
+const ANY = Symbol('any');
+type Pin = string | typeof ANY;
+export type BulkUpdateRule = {
+  name: string;
+  table: string;
+  set: Readonly<Record<string, Pin>>;
+  where: Readonly<Record<string, Pin>>;
+};
+
+export const BULK_UPDATES: readonly BulkUpdateRule[] = [
+  {
+    // src/hooks/useRecurringSchedules.ts useSkipWeek (one date) and useDeleteRecurringSchedule
+    // (every future date): cancel one schedule's still-scheduled visits.
+    name: "cancel a recurring schedule's scheduled visits",
+    table: 'jobs',
+    set: { status: 'cancelled', notes: ANY },
+    where: { recurring_schedule_id: ANY, status: 'scheduled' },
+  },
+];
+
+// The most rows one allowed bulk update may change; more and it is refused, changing nothing.
+export const BULK_UPDATE_MAX_ROWS = 100;
+
+function matchesBulkRule(rule: BulkUpdateRule, table: string, values: Record<string, unknown>, filters: unknown[]): boolean {
+  if (rule.table !== table) return false;
+  for (const [k, v] of Object.entries(values)) {
+    const pin = own(rule.set, k);
+    if (pin === undefined) return false;
+    if (pin !== ANY && v !== pin) return false;
   }
+  // A pinned set column is required: the rule is about setting it to that value.
+  if (!Object.entries(rule.set).every(([k, pin]) => pin === ANY || Object.hasOwn(values, k))) return false;
+  return Object.entries(rule.where).every(([c, pin]) =>
+    filters.some(
+      (f) =>
+        isObject(f) &&
+        !Object.hasOwn(f, 'not') &&
+        !Object.hasOwn(f, 'or') &&
+        f.col === c &&
+        f.op === 'eq' &&
+        (typeof f.value === 'string' || typeof f.value === 'number') &&
+        (pin === ANY || f.value === pin),
+    ),
+  );
 }
 
 function compileMutation(q: Record<string, unknown>, schema: Schema, table: string, p: Params): CompiledQuery {
@@ -267,8 +328,26 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
     const values = q.values as Record<string, unknown>;
     const sets = Object.keys(values).map((k) => `${col(schema, table, k)} = ${p.add(bindValue(schema, table, k, values[k]))}`);
     if (!hasFilters) fail('MISSING_FILTER', 'update requires at least one filter');
-    const where = compileWhere(q.filters, schema, table, p);
-    return { text: withReturning(`update ${t} t0 set ${sets.join(', ')}${where}`, q, schema, table), values: p.values, shape: 'rows' };
+    const filters = q.filters as unknown[];
+    const byId = idFilter(filters);
+    if (byId) {
+      if (tooManyIds(byId)) fail('UPDATE_TOO_MANY', `update takes at most ${MAX_IDS} ids at a time`);
+      const where = compileWhere(filters, schema, table, p);
+      return { text: withReturning(`update ${t} t0 set ${sets.join(', ')}${where}`, q, schema, table), values: p.values, shape: 'rows' };
+    }
+    if (!BULK_UPDATES.some((rule) => matchesBulkRule(rule, table, values, filters))) {
+      fail('UPDATE_NEEDS_ID', 'update must filter by id (id eq, or id in), or be one of the allowed bulk updates');
+    }
+    if (q.returning !== undefined || q.single !== undefined) fail('UNSUPPORTED', 'a bulk update takes no returning or single');
+    // One statement, one snapshot: count the matching rows (up to the cap + 1), and update only
+    // when the count is within the cap. The where text is reused, so its $n params are shared.
+    const where = compileWhere(filters, schema, table, p);
+    const max = BULK_UPDATE_MAX_ROWS;
+    const text =
+      `with "cap" as (select count(*)::int as n from (select 1 from ${t} t0${where} limit ${max + 1}) s), ` +
+      `"m" as (update ${t} t0 set ${sets.join(', ')}${where} and (select n from "cap") <= ${max} returning 1) ` +
+      'select (select n from "cap") as n';
+    return { text, values: p.values, shape: 'bulk', maxRows: max };
   }
 
   if (q.values !== undefined) fail('UNSUPPORTED', 'delete does not take values');

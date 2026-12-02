@@ -6,7 +6,8 @@ import type { Schema } from '../src/query/schema.ts';
 const schema: Schema = {
   columns: {
     customers: new Set(['id', 'name', 'phone', 'tags']),
-    jobs: new Set(['id', 'customer_id', 'status', 'price', 'notes']),
+    jobs: new Set(['id', 'customer_id', 'status', 'price', 'notes', 'recurring_schedule_id', 'scheduled_date', 'deleted_at']),
+    invoices: new Set(['id', 'customer_id', 'deleted_at', 'notes']),
     equipment: new Set(['id', 'name']),
     maintenance_log: new Set(['id', 'equipment_id', 'notes']),
     quotes: new Set(['id', 'items', 'discounts']),
@@ -14,6 +15,7 @@ const schema: Schema = {
   jsonColumns: {
     customers: new Set(),
     jobs: new Set(),
+    invoices: new Set(),
     equipment: new Set(),
     maintenance_log: new Set(),
     quotes: new Set(['items', 'discounts']),
@@ -331,6 +333,69 @@ test('delete by id list is capped', () => {
   const ids = (n: number) => Array.from({ length: n }, (_, i) => 'id' + i);
   assert.doesNotThrow(() => c({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'in', value: ids(100) }] }));
   rejects({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'in', value: ids(101) }] }, 400, 'DELETE_TOO_MANY');
+});
+
+// alc-qts: an update names its rows by id, or matches an allow-listed bulk shape.
+test('update without an id filter is refused unless it is an allow-listed bulk update', () => {
+  const unsafe: unknown[][] = [
+    [{ col: 'notes', op: 'like', value: '%' }],
+    [{ col: 'deleted_at', op: 'is', value: null }],
+    [{ col: 'id', op: 'neq', value: 'a' }],
+    [{ col: 'id', op: 'gte', value: '0' }],
+    [{ col: 'id', op: 'is', value: null }],
+    [{ not: { col: 'id', op: 'eq', value: 'a' } }],
+    [{ or: [{ col: 'id', op: 'eq', value: 'a' }, { col: 'notes', op: 'like', value: '%' }] }],
+    [{ col: 'customer_id', op: 'eq', value: 'c' }],
+    [{ col: 'id', op: 'eq', value: 'a', not: { col: 'notes', op: 'is', value: null } }],
+    [{ col: 'id', op: 'in', value: ['a'], or: [{ col: 'notes', op: 'like', value: '%' }] }],
+  ];
+  for (const table of ['invoices', 'customers', 'jobs']) {
+    const values = table === 'customers' ? { name: 'x' } : { deleted_at: '2026-12-02T00:00:00Z' };
+    for (const filters of unsafe) {
+      if (table === 'customers' && JSON.stringify(filters).match(/notes|deleted_at|customer_id/)) continue;
+      rejects({ table, action: 'update', values, filters }, 400, 'UPDATE_NEEDS_ID');
+    }
+  }
+});
+
+test('update by id compiles unchanged; id in is capped', () => {
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => 'id' + i);
+  const eq = c({ table: 'invoices', action: 'update', values: { notes: 'n' }, filters: [{ col: 'id', op: 'eq', value: 'a' }] });
+  assert.deepEqual(eq, { text: 'update "invoices" t0 set "notes" = $1 where t0."id" = $2', values: ['n', 'a'], shape: 'rows' });
+  assert.doesNotThrow(() => c({ table: 'jobs', action: 'update', values: { notes: 'n' }, filters: [{ col: 'id', op: 'in', value: ids(100) }] }));
+  rejects({ table: 'jobs', action: 'update', values: { notes: 'n' }, filters: [{ col: 'id', op: 'in', value: ids(101) }] }, 400, 'UPDATE_TOO_MANY');
+});
+
+test('allow-listed bulk update compiles to one capped statement', () => {
+  const q = c({
+    table: 'jobs',
+    action: 'update',
+    values: { status: 'cancelled', notes: 'Skipped: rain' },
+    filters: [
+      { col: 'recurring_schedule_id', op: 'eq', value: 's1' },
+      { col: 'scheduled_date', op: 'eq', value: '2026-12-09' },
+      { col: 'status', op: 'eq', value: 'scheduled' },
+    ],
+  });
+  const where = 't0."recurring_schedule_id" = $3 and t0."scheduled_date" = $4 and t0."status" = $5';
+  assert.deepEqual(q, {
+    text:
+      `with "cap" as (select count(*)::int as n from (select 1 from "jobs" t0 where ${where} limit 101) s), ` +
+      `"m" as (update "jobs" t0 set "status" = $1, "notes" = $2 where ${where} and (select n from "cap") <= 100 returning 1) ` +
+      'select (select n from "cap") as n',
+    values: ['cancelled', 'Skipped: rain', 's1', '2026-12-09', 'scheduled'],
+    shape: 'bulk',
+    maxRows: 100,
+  });
+});
+
+test('bulk updates take no returning or single', () => {
+  const filters = [
+    { col: 'recurring_schedule_id', op: 'eq', value: 's1' },
+    { col: 'status', op: 'eq', value: 'scheduled' },
+  ];
+  rejects({ table: 'jobs', action: 'update', values: { status: 'cancelled' }, filters, returning: 'id' }, 400, 'UNSUPPORTED');
+  rejects({ table: 'jobs', action: 'update', values: { status: 'cancelled' }, filters, single: 'one' }, 400, 'UNSUPPORTED');
 });
 
 const EMBED_CUSTOMER = `(select json_build_object('name', t1."name") from "customers" t1 where t1."id" = m."customer_id") as "customers"`;
