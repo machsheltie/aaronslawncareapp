@@ -84,7 +84,7 @@ export default function JobForm() {
       setJobType(job.job_type === 'quote_visit' ? 'quote_visit' : 'service')
       setSelectedServices(job.service_type.split(',').map(s => s.trim()).filter(Boolean))
       reset({
-        customer_id: job.customer_id,
+        customer_id: job.customer_id ?? '',
         service_type: job.service_type,
         frequency: 'one_time',
         scheduled_date: job.scheduled_date,
@@ -124,7 +124,7 @@ export default function JobForm() {
         if (qd.prospect_address) noteParts.unshift(`Address: ${qd.prospect_address}`)
 
         await createJob.mutateAsync({
-          customer_id: qd.customer_id || '',
+          customer_id: qd.customer_id || null,
           service_type: qd.service_type || 'mowing',
           scheduled_date: qd.scheduled_date,
           scheduled_time_start: qd.scheduled_time_start || null,

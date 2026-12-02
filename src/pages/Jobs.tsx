@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { useJobs, useUpdateJob, useDeleteJob, STATUS_OPTIONS, getServiceLabels } from '@/hooks/useJobs'
 import type { JobWithCustomer } from '@/hooks/useJobs'
 import { formatDate, todayInLouisville } from '@/lib/dates'
+import { getJobAddress, getJobDisplayName } from '@/lib/prospect'
 
 function getToday() {
   return todayInLouisville()
@@ -130,8 +131,8 @@ export default function Jobs() {
                         </span>
                       )}
                     </div>
-                    <p className="text-sm text-gray-600">{job.customers?.name ?? 'Unknown'}</p>
-                    <p className="text-xs text-gray-400">{job.customers?.property_address}</p>
+                    <p className="text-sm text-gray-600">{getJobDisplayName(job) ?? 'Unknown'}</p>
+                    <p className="text-xs text-gray-400">{job.customers?.property_address ?? getJobAddress(job)}</p>
                     <div className="flex gap-4 mt-2 text-xs text-gray-500">
                       <span>{formatDate(job.scheduled_date, { weekday: 'short', month: 'short', day: 'numeric' })}</span>
                       {job.scheduled_time_start && <span>{job.scheduled_time_start.slice(0, 5)}</span>}

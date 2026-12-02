@@ -1,0 +1,95 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import type { JobWithCustomer } from '@/hooks/useJobs'
+
+const openInMapsApp = vi.fn()
+const updateJob = vi.fn()
+let jobs: JobWithCustomer[] = []
+
+vi.mock('@/hooks/useJobs', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/hooks/useJobs')>()),
+  useJobs: () => ({ data: jobs, isLoading: false, refetch: vi.fn() }),
+  useUpdateJob: () => ({ mutate: updateJob, isPending: false }),
+  useCreateJob: () => ({ mutateAsync: vi.fn() }),
+  useRescheduleJob: () => ({ mutate: vi.fn(), isPending: false }),
+  useRainDay: () => ({ mutate: vi.fn(), isPending: false }),
+}))
+vi.mock('@/hooks/useCustomers', () => ({
+  useCreateCustomer: () => ({ mutateAsync: vi.fn() }),
+  useCustomers: () => ({ data: [] }),
+}))
+vi.mock('@/hooks/useReminders', () => ({
+  useTodayReminders: () => ({ data: [] }),
+  useCompleteReminder: () => ({ mutate: vi.fn() }),
+  useCreateReminder: () => ({ mutateAsync: vi.fn() }),
+}))
+vi.mock('@/hooks/useRecurringSchedules', () => ({
+  useGenerateUpcomingJobs: () => ({ mutate: vi.fn() }),
+  useSkipWeek: () => ({ mutate: vi.fn() }),
+}))
+vi.mock('@/lib/routeOptimizer', () => ({
+  geocodeAddress: async () => null,
+  optimizeRoute: () => ({ ordered: [], totalMiles: 0 }),
+  openInMapsApp: (address: string) => openInMapsApp(address),
+}))
+
+import MyDay from './MyDay'
+import { renderWithProviders } from '@/test/render'
+
+function quoteVisit(status: 'scheduled' | 'in_progress'): JobWithCustomer {
+  return {
+    id: 'job-1',
+    created_at: null,
+    updated_at: null,
+    customer_id: null,
+    service_type: 'mowing',
+    scheduled_date: '2026-12-10',
+    scheduled_time_start: null,
+    scheduled_time_end: null,
+    actual_start_time: null,
+    actual_end_time: null,
+    status,
+    estimated_price: null,
+    actual_price: null,
+    notes: 'Address: 9 Elm St, Louisville KY\nProspect: Pat Lee | 502-555-0100',
+    customer_instructions: '9 Elm St, Louisville KY',
+    completion_notes: null,
+    sync_status: 'synced',
+    last_sync_attempt: null,
+    deleted_at: null,
+    recurring_schedule_id: null,
+    is_rescheduled: false,
+    original_date: null,
+    job_type: 'quote_visit',
+    customers: null,
+  }
+}
+
+describe('MyDay quote visit for a prospect (no customer)', () => {
+  beforeEach(() => {
+    jobs = [quoteVisit('in_progress')]
+  })
+
+  it('shows the prospect name on the card', () => {
+    renderWithProviders(<MyDay />)
+    expect(screen.getByText('Pat Lee')).toBeInTheDocument()
+    expect(screen.getByText('9 Elm St, Louisville KY')).toBeInTheDocument()
+  })
+
+  it('Navigate opens Maps with the address from customer_instructions', async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: 'Navigate' }))
+    expect(openInMapsApp).toHaveBeenCalledWith('9 Elm St, Louisville KY')
+  })
+
+  it('Start opens Maps with the same address once the visit is started', async () => {
+    jobs = [quoteVisit('scheduled')]
+    updateJob.mockImplementation((_vars, opts) => opts?.onSuccess?.())
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: /Start/ }))
+    expect(openInMapsApp).toHaveBeenCalledWith('9 Elm St, Louisville KY')
+  })
+})

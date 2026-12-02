@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { useJobs, useUpdateJob, useCreateJob, useRescheduleJob, useRainDay, SERVICE_TYPES, SERVICE_EQUIPMENT, parseServiceTypes, getServiceLabels, getFullAddress } from '@/hooks/useJobs'
+import { useJobs, useUpdateJob, useCreateJob, useRescheduleJob, useRainDay, SERVICE_TYPES, SERVICE_EQUIPMENT, parseServiceTypes, getServiceLabels } from '@/hooks/useJobs'
 import { useCreateCustomer } from '@/hooks/useCustomers'
 import { useTodayReminders, useCompleteReminder } from '@/hooks/useReminders'
 import FollowUpForm from '@/components/FollowUpForm'
@@ -13,6 +13,7 @@ import { geocodeAddress, optimizeRoute, openInMapsApp } from '@/lib/routeOptimiz
 import type { Stop } from '@/lib/routeOptimizer'
 import type { JobWithCustomer } from '@/hooks/useJobs'
 import { addDays, formatDate, todayInLouisville } from '@/lib/dates'
+import { getJobAddress, getJobDisplayName } from '@/lib/prospect'
 
 function getToday() {
   return todayInLouisville()
@@ -89,7 +90,7 @@ export default function MyDay() {
     // Geocode all addresses
     const stops: Stop[] = await Promise.all(
       pendingJobs.map(async (job) => {
-        const addr = getFullAddress(job.customers)
+        const addr = getJobAddress(job)
         const geo = await geocodeAddress(addr)
         return {
           id: job.id,
@@ -147,10 +148,9 @@ export default function MyDay() {
       {
         onSuccess: () => {
           setWorkflow({ step: 'in_progress', jobId: job.id })
-          // Open maps to the address
-          if (job.customers) {
-            openInMapsApp(getFullAddress(job.customers))
-          }
+          // Open maps to the address (a prospect's address lives in customer_instructions)
+          const address = getJobAddress(job)
+          if (address) openInMapsApp(address)
         }
       }
     )
@@ -166,7 +166,7 @@ export default function MyDay() {
   }
 
   const handleSkip = (job: JobWithCustomer) => {
-    if (!confirm(`Skip ${job.customers?.name ?? 'this customer'} today? They'll be moved to their next scheduled date.`)) return
+    if (!confirm(`Skip ${getJobDisplayName(job) ?? 'this customer'} today? They'll be moved to their next scheduled date.`)) return
 
     // Cancel today's job
     updateJob.mutate(
@@ -412,7 +412,10 @@ export default function MyDay() {
       {rescheduleJobId && (
         <div className="bg-yellow-50 border-2 border-yellow-300 rounded-lg p-4 mb-4">
           <h3 className="font-semibold text-yellow-800 mb-2">
-            Reschedule — {todayJobs?.find(j => j.id === rescheduleJobId)?.customers?.name ?? 'Job'}
+            Reschedule — {(() => {
+              const target = todayJobs?.find(j => j.id === rescheduleJobId)
+              return (target && getJobDisplayName(target)) ?? 'Job'
+            })()}
           </h3>
           <input
             type="date"
@@ -684,7 +687,7 @@ export default function MyDay() {
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-gray-500">{job.customers?.name}</p>
+                    <p className="text-xs text-gray-500">{getJobDisplayName(job)}</p>
                     {job.is_rescheduled && job.original_date && (
                       <p className="text-[10px] text-yellow-600">
                         Originally {formatDate(job.original_date, { month: 'short', day: 'numeric' })}
@@ -701,7 +704,7 @@ export default function MyDay() {
 
               {/* Address */}
               <p className="text-xs font-medium mb-3 pl-9" style={{ color: '#132b13' }}>
-                {getFullAddress(job.customers)}
+                {getJobAddress(job)}
               </p>
 
               {/* Action buttons */}
@@ -752,6 +755,15 @@ export default function MyDay() {
                       </button>
                       <button
                         onClick={() => {
+                          const address = getJobAddress(job)
+                          if (address) openInMapsApp(address)
+                        }}
+                        className="px-3 py-2.5 border border-blue-300 text-blue-600 rounded-md text-sm hover:bg-blue-50 transition-colors"
+                      >
+                        Navigate
+                      </button>
+                      <button
+                        onClick={() => {
                           updateJob.mutate(
                             { id: job.id, status: 'completed', actual_end_time: new Date().toISOString() },
                             { onSuccess: () => { setWorkflow({ step: 'idle' }); refetch() } }
@@ -773,7 +785,8 @@ export default function MyDay() {
                       </button>
                       <button
                         onClick={() => {
-                          if (job.customers) openInMapsApp(getFullAddress(job.customers))
+                          const address = getJobAddress(job)
+                          if (address) openInMapsApp(address)
                         }}
                         className="px-3 py-2.5 border border-blue-300 text-blue-600 rounded-md text-sm hover:bg-blue-50 transition-colors"
                       >

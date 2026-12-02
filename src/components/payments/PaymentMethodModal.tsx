@@ -47,6 +47,8 @@ export default function PaymentMethodModal({
   if (!isOpen) return null
 
   const customer = job.customers
+  // A job with no customer (a quote visit for a prospect) has nobody to invoice.
+  const customerId = job.customer_id
   const customerName = customer?.name ?? 'Customer'
   const firstName = customerName.split(' ')[0]
   const phone = customer?.phone ?? ''
@@ -78,7 +80,7 @@ export default function PaymentMethodModal({
   }
 
   const handleTextInvoice = async () => {
-    if (!hasPhone) return
+    if (!hasPhone || !customerId) return
     setState({ kind: 'loading', method: 'text' })
     try {
       let photoPath: string | undefined
@@ -95,7 +97,7 @@ export default function PaymentMethodModal({
       const result = await createStripeInvoice.mutateAsync({
         invoiceId,
         jobData: {
-          customer_id: job.customer_id,
+          customer_id: customerId,
           job_id: job.id,
           service_type: job.service_type,
           amount,
@@ -145,10 +147,11 @@ export default function PaymentMethodModal({
   }
 
   const handleCashOrCheck = async (method: 'cash' | 'check') => {
+    if (!customerId) return
     setState({ kind: 'loading', method })
     try {
       const invoice = await createInvoice.mutateAsync({
-        customer_id: job.customer_id,
+        customer_id: customerId,
         job_id: job.id,
         subtotal: amount,
         notes,
@@ -171,10 +174,11 @@ export default function PaymentMethodModal({
   }
 
   const handleCardNow = async () => {
+    if (!customerId) return
     setState({ kind: 'loading', method: 'card' })
     try {
       const invoice = await createInvoice.mutateAsync({
-        customer_id: job.customer_id,
+        customer_id: customerId,
         job_id: job.id,
         subtotal: amount,
         notes,
@@ -196,6 +200,38 @@ export default function PaymentMethodModal({
   const loadingCash = state.kind === 'loading' && state.method === 'cash'
   const loadingCheck = state.kind === 'loading' && state.method === 'check'
   const loadingCard = state.kind === 'loading' && state.method === 'card'
+
+  if (!customerId) {
+    return (
+      <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 px-4">
+        <div className="bg-white rounded-lg shadow-xl p-6 w-full max-w-md">
+          <h3 className="text-lg font-semibold text-gray-800 mb-2">No customer to invoice</h3>
+          <p className="text-sm text-gray-600 mb-4">
+            This visit is for a prospect, not a customer yet, so there is nothing to bill. You can mark it completed.
+          </p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onComplete()
+                onClose()
+              }}
+              className="flex-1 bg-brand-green text-white py-3 rounded-md font-medium hover:bg-brand-accent transition-colors"
+            >
+              Mark completed
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-3 border border-gray-300 text-gray-600 rounded-md text-sm hover:bg-gray-50 transition-colors"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   if (state.kind === 'text_ready') {
     return (

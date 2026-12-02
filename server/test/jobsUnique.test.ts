@@ -38,7 +38,7 @@ test('migration makes (recurring_schedule_id, scheduled_date) unique and leaves 
   const { pg, db } = await dbBeforeUnique();
   const { customerId, scheduleId } = await seed(db);
   await addJob(db, customerId, scheduleId, '2026-06-03'); // a pre-existing, unique row
-  assert.deepEqual(await runMigrations(db, dir), [UNIQUE]);
+  assert.deepEqual(await runMigrations(db, dir, (f) => f <= UNIQUE), [UNIQUE]);
 
   await assert.rejects(addJob(db, customerId, scheduleId, '2026-06-03'), isUniqueViolation);
   // a cancelled job still holds its slot, so that visit can never be generated a second time

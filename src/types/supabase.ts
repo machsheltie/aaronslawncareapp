@@ -401,7 +401,7 @@ export type Database = {
           actual_start_time: string | null
           completion_notes: string | null
           created_at: string | null
-          customer_id: string
+          customer_id: string | null
           customer_instructions: string | null
           deleted_at: string | null
           estimated_price: number | null
@@ -426,7 +426,7 @@ export type Database = {
           actual_start_time?: string | null
           completion_notes?: string | null
           created_at?: string | null
-          customer_id: string
+          customer_id: string | null
           customer_instructions?: string | null
           deleted_at?: string | null
           estimated_price?: number | null
@@ -451,7 +451,7 @@ export type Database = {
           actual_start_time?: string | null
           completion_notes?: string | null
           created_at?: string | null
-          customer_id?: string
+          customer_id?: string | null
           customer_instructions?: string | null
           deleted_at?: string | null
           estimated_price?: number | null

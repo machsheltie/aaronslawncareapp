@@ -10,6 +10,7 @@ import { useInvoices } from '@/hooks/useInvoices'
 import { useExpenses } from '@/hooks/useExpenses'
 import type { JobWithCustomer } from '@/hooks/useJobs'
 import { addDays, currentMonthInLouisville, formatDate, todayInLouisville } from '@/lib/dates'
+import { getJobAddress, getJobDisplayName } from '@/lib/prospect'
 
 function getToday() {
   return todayInLouisville()
@@ -297,7 +298,7 @@ function JobRow({ job }: { job: JobWithCustomer }) {
             </span>
           )}
         </div>
-        <p className="text-xs text-gray-500 truncate">{job.customers?.name} — {job.customers?.property_address}</p>
+        <p className="text-xs text-gray-500 truncate">{getJobDisplayName(job)} — {job.customers?.property_address ?? getJobAddress(job)}</p>
       </div>
       <div className="text-right ml-4">
         {job.scheduled_time_start && (

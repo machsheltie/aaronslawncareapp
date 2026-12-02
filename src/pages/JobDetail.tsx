@@ -7,6 +7,7 @@ import PaymentForm from '@/components/payments/PaymentForm'
 import type { InvoiceWithCustomer } from '@/hooks/useInvoices'
 import { useQueryClient } from '@tanstack/react-query'
 import { addDays, formatDate, todayInLouisville } from '@/lib/dates'
+import { getJobAddress, getJobDisplayName, getJobPhone } from '@/lib/prospect'
 
 export default function JobDetail() {
   const { id } = useParams()
@@ -117,7 +118,7 @@ export default function JobDetail() {
           )}
           {job.status === 'in_progress' && (
             <button
-              onClick={() => setPaymentModalOpen(true)}
+              onClick={() => (job.customer_id ? setPaymentModalOpen(true) : handleStatusChange('completed'))}
               className="flex-1 bg-green-100 text-green-800 py-2 rounded-md font-medium hover:bg-green-200 transition-colors"
             >
               Complete Job
@@ -133,7 +134,7 @@ export default function JobDetail() {
       )}
 
       {/* Create Invoice for completed jobs */}
-      {job.status === 'completed' && (
+      {job.status === 'completed' && job.customer_id && (
         <Link
           to={`/documents/invoices/new?customer=${job.customer_id}&job=${job.id}`}
           className="block bg-brand-green text-white text-center py-3 rounded-lg font-medium hover:bg-brand-accent transition-colors mb-4"
@@ -178,12 +179,10 @@ export default function JobDetail() {
 
       {/* Info Card */}
       <div className="bg-white rounded-lg shadow-sm border border-gray-100 p-6 space-y-4">
-        <Section title="Customer">
-          <InfoRow label="Name" value={job.customers?.name ?? '—'} />
-          <InfoRow label="Address" value={job.customers?.property_address ?? '—'} />
-          {(job.customers as unknown as { phone?: string })?.phone && (
-            <InfoRow label="Phone" value={(job.customers as unknown as { phone: string }).phone} />
-          )}
+        <Section title={job.customers ? 'Customer' : 'Prospect'}>
+          <InfoRow label="Name" value={getJobDisplayName(job) ?? '—'} />
+          <InfoRow label="Address" value={job.customers?.property_address ?? (getJobAddress(job) || '—')} />
+          {getJobPhone(job) && <InfoRow label="Phone" value={getJobPhone(job)} />}
         </Section>
 
         <Section title="Schedule">
