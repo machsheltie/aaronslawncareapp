@@ -386,6 +386,38 @@ test('create-payment-intent errors: paid 400, missing id 400, unknown 404, Strip
   assert.equal((await invoiceRow(db, unpaid)).stripe_payment_intent_id, null);
 });
 
+test('alc-1ev: create-payment-intent accepts an invoice whose last payment failed (status 200, intent created)', async () => {
+  const { db, fake, payIntent } = await setup();
+  const customer = await insertCustomer(db);
+
+  // Never had an intent stored (e.g. a failed texted-invoice payment).
+  const bare = await insertInvoice(db, customer, { payment_status: 'failed', total: 30 });
+  const first = await payIntent({ invoiceId: bare });
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.json, { clientSecret: 'pi_test_1_secret_xyz', paymentIntentId: 'pi_test_1' });
+  assert.equal((fake.find('paymentIntents.create')[0].args[0] as { amount: number }).amount, 3000);
+  assert.equal((await invoiceRow(db, bare)).stripe_payment_intent_id, 'pi_test_1');
+
+  // The usual case: the webhook set 'failed' for the stored intent, which Stripe returns to
+  // requires_payment_method. A retry by bank gets a new intent and the failed one is cancelled.
+  const retried = await insertInvoice(db, customer, { payment_status: 'failed' });
+  await db.query(
+    `update invoices set stripe_payment_intent_id = 'pi_failed', stripe_payment_status = 'failed' where id = $1`,
+    [retried],
+  );
+  fake.state.piStatus = 'requires_payment_method';
+  const second = await payIntent({ invoiceId: retried, paymentMethodType: 'us_bank_account' });
+  assert.equal(second.status, 200);
+  assert.equal(second.json.clientSecret, 'pi_test_1_secret_xyz');
+  assert.equal(fake.find('paymentIntents.create').length, 2);
+  assert.deepEqual(fake.find('paymentIntents.cancel').map((c) => c.args[0]), ['pi_failed']);
+  const row = await invoiceRow(db, retried);
+  assert.equal(row.stripe_payment_intent_id, 'pi_test_1');
+  assert.equal(row.stripe_payment_status, 'requires_payment_method');
+  // The invoice stays 'failed' until the webhook reports the new intent's outcome.
+  assert.equal(row.payment_status, 'failed');
+});
+
 test('create-payment-intent refuses 409 while a payment is processing', async () => {
   const { db, fake, payIntent } = await setup();
   const invoice = await insertInvoice(db, await insertCustomer(db), { payment_status: 'processing' });

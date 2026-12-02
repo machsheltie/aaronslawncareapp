@@ -2,13 +2,15 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useInvoices, useDeleteInvoice, PAYMENT_STATUS_OPTIONS } from '@/hooks/useInvoices'
 import MarkPaidModal from '@/components/payments/MarkPaidModal'
-import { formatDate, todayInLouisville } from '@/lib/dates'
+import { formatDate } from '@/lib/dates'
+import { canTakePayment, isOutstanding, isOverdue } from '@/lib/invoiceStatus'
 
 export default function Invoices() {
   const [statusFilter, setStatusFilter] = useState('')
-  const { data: invoices, isLoading, error } = useInvoices({
-    status: statusFilter || undefined,
-  })
+  const { data: invoices, isLoading, error } = useInvoices(statusFilter ? { status: statusFilter } : undefined)
+  // The summary covers every invoice, whatever the filter shows (alc-1ev). With no filter this is
+  // the same query as the list, so it is fetched once.
+  const { data: allInvoices } = useInvoices()
   const deleteInvoice = useDeleteInvoice()
   const [markPaidTarget, setMarkPaidTarget] = useState<{ id: string; number: string } | null>(null)
 
@@ -22,9 +24,9 @@ export default function Invoices() {
     })
   }
 
-  // Summary stats
-  const unpaidTotal = invoices?.filter(i => i.payment_status === 'unpaid').reduce((sum, i) => sum + Number(i.total), 0) ?? 0
-  const paidTotal = invoices?.filter(i => i.payment_status === 'paid').reduce((sum, i) => sum + Number(i.total), 0) ?? 0
+  // Summary stats: Outstanding is unpaid, failed and processing (the same as Reports).
+  const unpaidTotal = allInvoices?.filter(i => isOutstanding(i.payment_status)).reduce((sum, i) => sum + Number(i.total), 0) ?? 0
+  const paidTotal = allInvoices?.filter(i => i.payment_status === 'paid').reduce((sum, i) => sum + Number(i.total), 0) ?? 0
 
   return (
     <div>
@@ -105,7 +107,7 @@ export default function Invoices() {
         <div className="space-y-3">
           {invoices.map((invoice) => {
             const statusInfo = PAYMENT_STATUS_OPTIONS.find(s => s.value === invoice.payment_status)
-            const isOverdue = invoice.payment_status === 'unpaid' && invoice.due_date < todayInLouisville()
+            const overdue = isOverdue(invoice)
 
             return (
               <div key={invoice.id} className="rounded-lg shadow-sm border border-green-200 p-4 hover:shadow-md transition-shadow" style={{ backgroundColor: '#c0efbf' }}>
@@ -116,7 +118,7 @@ export default function Invoices() {
                       <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${statusInfo?.color ?? ''}`}>
                         {statusInfo?.label}
                       </span>
-                      {isOverdue && (
+                      {overdue && (
                         <span className="text-xs px-2 py-0.5 rounded-full bg-red-500 text-white font-medium">
                           Overdue
                         </span>
@@ -136,7 +138,7 @@ export default function Invoices() {
 
                   <div className="flex items-center gap-2 ml-4">
                     <span className="text-lg font-bold text-gray-800">${Number(invoice.total).toFixed(2)}</span>
-                    {invoice.payment_status === 'unpaid' && (
+                    {canTakePayment(invoice.payment_status) && (
                       <button
                         onClick={() => setMarkPaidTarget({ id: invoice.id, number: invoice.invoice_number })}
                         className="text-xs bg-green-100 text-green-700 px-2 py-1 rounded hover:bg-green-200 transition-colors"

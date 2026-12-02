@@ -196,6 +196,61 @@ describe('InvoiceDetail Mark Paid and Delete when the Stripe void fails (alc-a3h
   })
 })
 
+describe('InvoiceDetail after a failed or processing payment (alc-1ev)', () => {
+  const ACTIONS = ['Mark Paid', /Text Invoice/, /Collect Payment/] as const
+
+  it("a failed payment shows 'The last payment attempt failed' and every payment action", async () => {
+    state.invoice = invoice({ payment_status: 'failed', stripe_payment_status: 'failed' })
+    renderPage()
+    expect(await screen.findByText('The last payment attempt failed')).toBeVisible()
+    for (const name of ACTIONS) expect(screen.getByRole('button', { name })).toBeVisible()
+  })
+
+  it('a failed invoice can be marked paid through the server (record-payment), like an unpaid one', async () => {
+    const user = userEvent.setup()
+    state.invoice = invoice({ payment_status: 'failed', stripe_payment_status: 'failed' })
+    renderPage()
+    await user.click(await screen.findByRole('button', { name: 'Mark Paid' }))
+    await user.click(screen.getByRole('button', { name: /Cash/ }))
+    await waitFor(() => expect(screen.queryByText('How was this invoice paid?')).not.toBeInTheDocument())
+    expect(state.invoke).toEqual([{ name: 'record-payment', body: { invoiceId: ID, paymentMethod: 'cash' } }])
+    expect(state.writes).toEqual([])
+  })
+
+  it('a failed invoice opens the card / bank payment form from Collect Payment', async () => {
+    const user = userEvent.setup()
+    state.invoice = invoice({ payment_status: 'failed', stripe_payment_status: 'failed' })
+    renderPage()
+    await user.click(await screen.findByRole('button', { name: /Collect Payment/ }))
+    expect(screen.getByRole('heading', { name: /Payment — INV-20261202-001/ })).toBeVisible()
+  })
+
+  it("a processing payment shows 'Bank payment in progress' with '3-5 business days' and no payment actions", async () => {
+    state.invoice = invoice({ payment_status: 'processing', stripe_payment_status: 'processing', payment_method: 'ach' })
+    renderPage()
+    expect(await screen.findByText('Bank payment in progress')).toBeVisible()
+    expect(screen.getByText(/3-5 business days/)).toBeVisible()
+    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    expect(screen.queryByText('The last payment attempt failed')).not.toBeInTheDocument()
+  })
+
+  it('an unpaid invoice shows neither banner', async () => {
+    state.invoice = invoice()
+    renderPage()
+    await screen.findByText('INV-20261202-001')
+    expect(screen.queryByText('The last payment attempt failed')).not.toBeInTheDocument()
+    expect(screen.queryByText('Bank payment in progress')).not.toBeInTheDocument()
+    for (const name of ACTIONS) expect(screen.getByRole('button', { name })).toBeVisible()
+  })
+
+  it('a paid invoice shows no payment actions', async () => {
+    state.invoice = invoice({ payment_status: 'paid', payment_method: 'cash', amount_paid: 80 })
+    renderPage()
+    await screen.findByText('INV-20261202-001')
+    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+  })
+})
+
 describe('InvoiceDetail Text Invoice (alc-lwo)', () => {
   it('asks the server for the current link even when one is stored, and texts the link it returns', async () => {
     const user = userEvent.setup()

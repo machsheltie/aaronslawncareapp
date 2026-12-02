@@ -6,7 +6,8 @@ import MarkPaidModal from '@/components/payments/MarkPaidModal'
 import { useQueryClient } from '@tanstack/react-query'
 import { downloadInvoicePdf } from '@/lib/generateInvoicePdf'
 import { normalizeToE164 } from '@/lib/phone'
-import { formatDate, todayInLouisville } from '@/lib/dates'
+import { formatDate } from '@/lib/dates'
+import { canTakePayment, isOverdue } from '@/lib/invoiceStatus'
 
 export default function InvoiceDetail() {
   const { id } = useParams()
@@ -82,7 +83,9 @@ export default function InvoiceDetail() {
   }
 
   const statusInfo = PAYMENT_STATUS_OPTIONS.find(s => s.value === invoice.payment_status)
-  const isOverdue = invoice.payment_status === 'unpaid' && invoice.due_date < todayInLouisville()
+  const overdue = isOverdue(invoice)
+  // Unpaid, or the last card or bank payment failed (alc-1ev). Not while a bank payment is clearing.
+  const payable = canTakePayment(invoice.payment_status)
 
   return (
     <div className="max-w-2xl mx-auto">
@@ -97,7 +100,7 @@ export default function InvoiceDetail() {
             <span className={`inline-block text-xs px-2 py-0.5 rounded-full font-medium ${statusInfo?.color ?? ''}`}>
               {statusInfo?.label ?? invoice.payment_status}
             </span>
-            {isOverdue && (
+            {overdue && (
               <span className="text-xs px-2 py-0.5 rounded-full bg-red-500 text-white font-medium">
                 Overdue
               </span>
@@ -105,7 +108,7 @@ export default function InvoiceDetail() {
           </div>
         </div>
         <div className="flex gap-2">
-          {invoice.payment_status === 'unpaid' && (
+          {payable && (
             <button
               onClick={() => setShowMarkPaid(true)}
               className="bg-green-600 text-white px-4 py-2 rounded-md text-sm font-medium hover:bg-green-700 transition-colors"
@@ -136,6 +139,9 @@ export default function InvoiceDetail() {
       )}
 
       {invoice.payment_conflict && <PaymentConflict kind={invoice.payment_conflict} note={invoice.payment_conflict_note} />}
+
+      {invoice.payment_status === 'failed' && <PaymentFailedNotice />}
+      {invoice.payment_status === 'processing' && <PaymentProcessingNotice />}
 
       {/* Invoice Card */}
       <div className="bg-white rounded-lg shadow-sm border border-gray-100 p-6 space-y-4">
@@ -187,7 +193,7 @@ export default function InvoiceDetail() {
       </div>
 
       {/* Adaptive Text Invoice + Collect Payment */}
-      {invoice.payment_status === 'unpaid' && (
+      {payable && (
         <div className="mt-4 space-y-2">
           <button
             onClick={handleTextInvoice}
@@ -225,7 +231,7 @@ export default function InvoiceDetail() {
       />
 
       {/* Payment Modal */}
-      {showPayment && invoice.payment_status === 'unpaid' && (
+      {showPayment && payable && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 px-4">
           <div className="bg-white rounded-lg shadow-xl p-6 w-full max-w-md">
             <div className="flex items-center justify-between mb-4">
@@ -267,6 +273,34 @@ function PaymentConflict({ kind, note }: { kind: string; note: string | null }) 
     <div role="alert" className="mb-4 rounded-lg border-2 border-red-300 bg-red-50 px-4 py-3">
       <p className="font-semibold text-red-800">{title}</p>
       {note && <p className="mt-1 whitespace-pre-line text-sm text-red-700">{note}</p>}
+    </div>
+  )
+}
+
+// alc-1ev: a card or bank payment the webhook reported as failed. The invoice is still owed, and
+// every way to settle it stays available.
+function PaymentFailedNotice() {
+  return (
+    <div role="status" className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3">
+      <p className="font-semibold text-red-800">The last payment attempt failed</p>
+      <p className="mt-1 text-sm text-red-700">
+        The card or bank payment did not go through, so this invoice is still owed. Try again with Collect Payment,
+        text the customer a new link, or use Mark Paid if they paid another way.
+      </p>
+    </div>
+  )
+}
+
+// alc-1ev: a bank (ACH) debit is clearing. Taking another payment now could charge the customer
+// twice, so the payment actions are hidden until the webhook marks it paid or failed.
+function PaymentProcessingNotice() {
+  return (
+    <div role="status" className="mb-4 rounded-lg border border-yellow-200 bg-yellow-50 px-4 py-3">
+      <p className="font-semibold text-yellow-900">Bank payment in progress</p>
+      <p className="mt-1 text-sm text-yellow-800">
+        A bank payment takes 3-5 business days to clear. This invoice changes to Paid on its own when it does, or
+        shows the failure if the bank returns it. Nothing to do until then.
+      </p>
     </div>
   )
 }

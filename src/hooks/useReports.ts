@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { addDays, firstOfMonthsAgo, louisvilleYmd, todayInLouisville } from '@/lib/dates'
+import { OUTSTANDING_STATUSES } from '@/lib/invoiceStatus'
 
 /** Which date puts a paid invoice in a month: cash = paid_at (Louisville), accrual = invoice_date. */
 export type MonthBasis = 'cash' | 'accrual' | 'both'
@@ -24,7 +25,6 @@ export interface ReportStats {
   jobsByService: { service: string; count: number }[]
 }
 
-const OUTSTANDING_STATUSES = ['unpaid', 'failed', 'processing']
 
 // Louisville is 4 or 5 hours behind UTC, so a day's paid_at moments all fall within one day
 // either side of that day in UTC. Query that wider window, then trim by Louisville date.
@@ -77,7 +77,7 @@ export async function fetchReportStats(
     .from('invoices')
     .select('total')
     .is('deleted_at', null)
-    .in('payment_status', OUTSTANDING_STATUSES)
+    .in('payment_status', [...OUTSTANDING_STATUSES])
 
   if (owedError) throw owedError
 
