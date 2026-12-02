@@ -4,20 +4,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import App from './App'
 import './styles/index.css'
 import { dropLegacyCaches } from './lib/legacyCaches'
+import { initSwUpdate } from './lib/swUpdate'
 
-// Register service worker for PWA
-import { registerSW } from 'virtual:pwa-register'
-
-const updateSW = registerSW({
-  onNeedRefresh() {
-    if (confirm('New version available. Reload to update?')) {
-      updateSW(true)
-    }
-  },
-  onOfflineReady() {
-    console.log('App ready to work offline')
-  },
-})
+// Register the service worker; a new version waits for Aaron to tap the update banner
+initSwUpdate()
 
 dropLegacyCaches()
 

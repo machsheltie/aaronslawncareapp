@@ -4,6 +4,7 @@ import { useAuth } from '@/components/providers/AuthProvider'
 import { useOnlineStatus } from '@/hooks/useOnlineStatus'
 import { syncOfflineQueue } from '@/lib/offlineSync'
 import { getPendingCount } from '@/lib/offlineDb'
+import { UpdateBanner } from './UpdateBanner'
 
 import mydayIcon from '@/assets/icons/myday.png'
 import jobsIcon from '@/assets/icons/jobs.png'
@@ -123,6 +124,8 @@ export function AppLayout() {
       <main className="max-w-7xl mx-auto px-4 py-6 pb-24 sm:pb-6">
         <Outlet />
       </main>
+
+      <UpdateBanner />
     </div>
   )
 }

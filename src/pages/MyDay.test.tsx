@@ -31,6 +31,12 @@ vi.mock('@/hooks/useRecurringSchedules', () => ({
   useGenerateUpcomingJobs: () => ({ mutate: vi.fn() }),
   useSkipWeek: () => ({ mutate: vi.fn() }),
 }))
+vi.mock('@/components/payments/PaymentMethodModal', () => ({
+  // Stand-in for the real modal (its Stripe/invoice hooks are not under test here).
+  default: ({ onComplete }: { onComplete: () => void }) => (
+    <button onClick={onComplete}>Stub: payment taken</button>
+  ),
+}))
 vi.mock('@/lib/routeOptimizer', () => ({
   geocodeAddress: async () => null,
   optimizeRoute: () => ({ ordered: [], totalMiles: 0 }),
@@ -39,6 +45,7 @@ vi.mock('@/lib/routeOptimizer', () => ({
 
 import MyDay from './MyDay'
 import { renderWithProviders } from '@/test/render'
+import { setBusy, isBusy } from '@/lib/swUpdate'
 
 function quoteVisit(status: 'scheduled' | 'in_progress'): JobWithCustomer {
   return {
@@ -141,5 +148,45 @@ describe('MyDay when the jobs request fails', () => {
     expect(screen.queryByText(/No jobs today/)).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Retry' }))
     expect(refetchJobs).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('MyDay holds the service-worker update banner while a completion is in progress', () => {
+  beforeEach(() => {
+    jobs = [{ ...quoteVisit('in_progress'), job_type: 'regular', notes: null }]
+    jobsError = false
+    jobsPaused = false
+    setBusy(false)
+  })
+
+  it('sets busy when the photo_prompt step opens and clears it when the workflow returns to idle', async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    expect(isBusy()).toBe(false)
+
+    await user.click(screen.getByRole('button', { name: 'Finished' }))
+    expect(screen.getByText('Job Complete — Take a Photo')).toBeInTheDocument()
+    expect(isBusy()).toBe(true)
+
+    // Skip photo -> payment step: still busy.
+    await user.click(screen.getByRole('button', { name: /Skip Photo/ }))
+    expect(screen.getByRole('button', { name: 'Stub: payment taken' })).toBeInTheDocument()
+    expect(isBusy()).toBe(true)
+
+    // Payment taken -> job completed -> workflow idle: busy clears.
+    updateJob.mockImplementation((_vars, opts) => opts?.onSuccess?.())
+    await user.click(screen.getByRole('button', { name: 'Stub: payment taken' }))
+    expect(screen.queryByText('Job Complete — Take a Photo')).not.toBeInTheDocument()
+    expect(isBusy()).toBe(false)
+  })
+
+  it('clears busy when MyDay unmounts mid-workflow', async () => {
+    const user = userEvent.setup()
+    const { unmount } = renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: 'Finished' }))
+    expect(isBusy()).toBe(true)
+
+    unmount()
+    expect(isBusy()).toBe(false)
   })
 })

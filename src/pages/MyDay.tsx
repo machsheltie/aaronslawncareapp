@@ -14,6 +14,7 @@ import type { Stop } from '@/lib/routeOptimizer'
 import type { JobWithCustomer } from '@/hooks/useJobs'
 import { addDays, formatDate, todayInLouisville } from '@/lib/dates'
 import { getJobAddress, getJobDisplayName } from '@/lib/prospect'
+import { setBusy } from '@/lib/swUpdate'
 
 function getToday() {
   return todayInLouisville()
@@ -55,6 +56,13 @@ export default function MyDay() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const hasGenerated = useRef(false)
   const queryClient = useQueryClient()
+
+  // Hold the "Update ready" banner while a completion (photo, payment) is open
+  const completionOpen = workflow.step !== 'idle' || cardPaymentInvoice !== null
+  useEffect(() => {
+    setBusy(completionOpen)
+  }, [completionOpen])
+  useEffect(() => () => setBusy(false), [])
 
   // Auto-generate upcoming jobs on load
   useEffect(() => {
