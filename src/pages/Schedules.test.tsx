@@ -168,8 +168,26 @@ describe('Schedules: Edit (alc-d50)', () => {
   it('acceptance 1: every schedule row has an Edit link to /schedules/:id/edit, paused or not', async () => {
     serve(undefined, { ...SCHEDULE, is_active: false, paused_at: '2026-12-01T00:00:00Z' })
     renderWithProviders(<Schedules />)
-    const edit = await screen.findByRole('link', { name: 'Edit' })
+    const edit = await screen.findByRole('link', { name: /^Edit/ })
     expect(edit).toHaveAttribute('href', '/schedules/s-1/edit')
+  })
+
+  it('alc-8v3 acceptance 4: each Edit link is named for its own schedule, so a screen reader can tell them apart', async () => {
+    const other = {
+      ...SCHEDULE, id: 's-2', service_type: 'leaf_removal', frequency: 'monthly',
+      customers: { name: 'Bob Ray', property_address: '9 Oak Ave' },
+    }
+    fake.respond = (c) =>
+      c.table === 'recurring_schedules' && c.action === 'select'
+        ? { data: [SCHEDULE, other, { ...SCHEDULE, id: 's-3', service_type: 'aeration' }], error: null }
+        : { data: [], error: null }
+    renderWithProviders(<Schedules />)
+
+    const annMowing = await screen.findByRole('link', { name: 'Edit schedule: Ann Lee, Mowing, Weekly' })
+    expect(annMowing).toHaveAttribute('href', '/schedules/s-1/edit')
+    expect(screen.getByRole('link', { name: 'Edit schedule: Bob Ray, Leaf Removal, Monthly' })).toHaveAttribute('href', '/schedules/s-2/edit')
+    expect(screen.getByRole('link', { name: 'Edit schedule: Ann Lee, Aeration, Weekly' })).toHaveAttribute('href', '/schedules/s-3/edit')
+    expect(screen.getAllByRole('link', { name: /^Edit/ })).toHaveLength(3)
   })
 
   it('links to the new-schedule form', async () => {

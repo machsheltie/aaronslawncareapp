@@ -58,7 +58,11 @@ function serve(schedule: Record<string, unknown> = SCHEDULE, failOn?: (c: Call) 
   fake.respond = (c) => {
     if (failOn?.(c)) return { data: null, error: new Error('Server unreachable') }
     if (c.table === 'recurring_schedules' && c.action === 'select') return { data: schedule, error: null }
-    if (c.table === 'jobs' && c.action === 'select') return { data: AHEAD, error: null }
+    if (c.table === 'jobs' && c.action === 'select') {
+      // no visit an earlier edit cancelled; the scheduled ones still to come
+      const editCancelled = c.filters.some(([col, , v]) => col === 'cancel_reason' && v === 'schedule_edit')
+      return { data: editCancelled ? [] : AHEAD, error: null }
+    }
     if (c.table === 'customers') return { data: [{ id: 'c-1', name: 'Ann Lee', property_address: '1 Main St' }], error: null }
     return { data: [], error: null }
   }

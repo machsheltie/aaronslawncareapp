@@ -40,6 +40,21 @@ export interface GeneratorStore {
    */
   insertJobs(rows: GeneratedJob[]): Promise<void>
   setMarker(scheduleId: string, date: string): Promise<void>
+  /**
+   * Brings back, as scheduled and carrying the schedule's values, the visits of this schedule that
+   * a schedule edit cancelled ('schedule_edit') and that are on one of `dates` (from `today` on).
+   * A visit that already has a note of its own keeps it. Never touches a visit cancelled any other
+   * way, one with an invoice, or one that is not on `dates`.
+   */
+  reviveEditCancelled(schedule: ScheduleToGenerate, dates: ReadonlySet<string>, today: string): Promise<void>
+}
+
+/**
+ * The dates a schedule needs a visit on, from `today` to 4 weeks ahead: its whole pattern counted
+ * from the start date (not from the generation marker), without its skip dates.
+ */
+export function datesTheScheduleNeeds(schedule: ScheduleToGenerate, skips: ReadonlySet<string>, today: string): string[] {
+  return scheduleDatesToGenerate({ ...schedule, last_generated_date: null }, skips, today, 28)
 }
 
 function jobFor(schedule: ScheduleToGenerate, scheduledDate: string): GeneratedJob {
@@ -64,7 +79,8 @@ function jobFor(schedule: ScheduleToGenerate, scheduledDate: string): GeneratedJ
  *  - `last_generated_date` only moves forward AFTER the insert succeeded, so a failed insert is
  *    retried in full on the next run;
  *  - dates at or before that marker are never generated again, so a visit that was cancelled or
- *    moved stays that way.
+ *    moved stays that way, except one a schedule edit cancelled on a date the schedule still needs
+ *    (an edit that failed part-way): that one is brought back.
  * Throws on any database failure.
  */
 export async function generateJobsForSchedule(
@@ -83,6 +99,11 @@ export async function generateJobsForSchedule(
   }
 
   const skips = await store.skipDates(schedule.id)
+  // First heal a schedule edit that stopped half way: its stale visits were cancelled but the
+  // schedule kept the old pattern, so those dates would otherwise stay empty (a cancelled visit
+  // holds its slot, and dates up to the marker are never generated again).
+  const needed = datesTheScheduleNeeds(schedule, skips, today)
+  if (needed.length > 0) await store.reviveEditCancelled(schedule, new Set(needed), today)
   const dates = scheduleDatesToGenerate(schedule, skips, today, 28)
   if (dates.length === 0) return
 

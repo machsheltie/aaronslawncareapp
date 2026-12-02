@@ -116,7 +116,11 @@ describe('usePauseSchedule: resuming', () => {
     fake.respond = (c) => {
       if (c.table === 'recurring_schedules' && c.action === 'select') return { data: SCHEDULE, error: null }
       if (c.table === 'schedule_skips') return { data: skipDates.map((d) => ({ skip_date: d })), error: null }
-      if (c.table === 'jobs' && c.action === 'select') return { data: cancelledAhead, error: null }
+      if (c.table === 'jobs' && c.action === 'select') {
+        // the visits the pause cancelled; none were cancelled by an edit
+        const byEdit = c.filters.some(([col, , v]) => col === 'cancel_reason' && v === 'schedule_edit')
+        return { data: byEdit ? [] : cancelledAhead, error: null }
+      }
       return { data: null, error: null }
     }
   }
@@ -139,7 +143,7 @@ describe('usePauseSchedule: resuming', () => {
     const { result } = renderHook(() => usePauseSchedule(), { wrapper: wrap() })
     await result.current.mutateAsync({ id: 's-1', pause: false })
 
-    const finds = callsTo('jobs', 'select').filter((c) => c.filters.some(([col]) => col === 'cancel_reason'))
+    const finds = callsTo('jobs', 'select').filter((c) => c.filters.some(([col, , v]) => col === 'cancel_reason' && v === 'paused'))
     expect(finds).toHaveLength(1)
     expect(filtersOf(finds[0])).toEqual(
       expect.arrayContaining([
@@ -248,8 +252,14 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
   // The schedule row, the visits still to come (scheduled, or cancelled by an earlier edit), the
   // invoices on them and the skip dates, as the server holds them. `ahead` answers whatever the
   // lookup asks for except the edit-cancelled visits, which `editCancelled` answers.
-  function serve({ schedule = EDITABLE, ahead = AHEAD, editCancelled = [], invoiced = [], skips = [] }: Setup = {}) {
+  function serve({ schedule = EDITABLE, ahead = AHEAD, editCancelled: editCancelledAtStart = [], invoiced = [], skips = [] }: Setup = {}) {
+    let editCancelled = editCancelledAtStart
     fake.respond = (c) => {
+      if (c.table === 'jobs' && c.action === 'update' && (c.values as { status?: string }).status === 'scheduled') {
+        // a visit brought back is not edit-cancelled any more, as on the server
+        const brought = c.filters.find(([col, op]) => col === 'id' && op === 'in')?.[2] as string[] | undefined
+        editCancelled = editCancelled.filter((v) => !brought?.includes(v.id))
+      }
       if (c.table === 'recurring_schedules' && c.action === 'select') return { data: schedule, error: null }
       if (c.table === 'jobs' && c.action === 'select') {
         const edited = c.filters.some(([col, , v]) => col === 'cancel_reason' && v === 'schedule_edit')
@@ -529,11 +539,49 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
         expect(scheduleUpdates()[0].values).toEqual({ end_date: '2027-06-01' })
       })
 
-      it('a price-only edit brings nothing back (it does not even look)', async () => {
+      it('alc-8v3: a price-only edit also brings back the visits an edit cancelled on dates the schedule still needs (healing a failed edit)', async () => {
         serve({ editCancelled: EDITED })
         await edit({ estimated_price: 85 })
+        expect(revives()).toHaveLength(1)
+        expect(idsOf(revives()[0])).toEqual(EDITED.map((v) => v.id))
+        expect(revives()[0].values).toMatchObject({ status: 'scheduled', cancel_reason: null, estimated_price: 85 })
+        // before the schedule row is saved, so a failure there is retried in full
+        const revive = fake.calls.findIndex((c) => c.table === 'jobs' && c.action === 'update' && (c.values as { status?: string }).status === 'scheduled')
+        const save = fake.calls.findIndex((c) => c.table === 'recurring_schedules' && c.action === 'update')
+        expect(save).toBeGreaterThan(revive)
+      })
+
+      it('alc-8v3: a visit with a note of its own keeps it; one with none takes the schedule note', async () => {
+        const WITH_NOTE = [{ ...EDITED[0], notes: 'Dog in the yard' }, { ...EDITED[1], notes: null }]
+        serve({ editCancelled: WITH_NOTE })
+        await edit({ estimated_price: 85 })
+        const [keeps, takes] = revives()
+        expect(idsOf(keeps)).toEqual([EDITED[0].id])
+        expect(keeps.values).not.toHaveProperty('notes')
+        expect(idsOf(takes)).toEqual([EDITED[1].id])
+        expect(takes.values).toMatchObject({ notes: 'Gate code 1234' })
+      })
+
+      it('alc-8v3: a paused schedule brings nothing back by an edit (resuming does)', async () => {
+        serve({ schedule: { ...EDITABLE, is_active: false, paused_at: '2026-12-01T00:00:00Z' }, editCancelled: EDITED })
+        await edit({ estimated_price: 85 })
         expect(revives()).toHaveLength(0)
-        expect(callsTo('jobs', 'select').some((c) => c.filters.some(([, , v]) => v === 'schedule_edit'))).toBe(false)
+      })
+
+      it('alc-8v3: saving with nothing changed still brings them back, and sends no schedule update', async () => {
+        serve({ editCancelled: EDITED })
+        await edit({ estimated_price: 60 })
+        expect(revives()).toHaveLength(1)
+        expect(scheduleUpdates()).toHaveLength(0)
+      })
+
+      it('alc-8v3: a notes edit moves the schedule old note to the edit-cancelled visits that still carry it, and only those', async () => {
+        const MIXED = [{ ...EDITED[0], notes: 'Gate code 1234' }, { ...EDITED[1], notes: 'Dog in the yard' }]
+        serve({ schedule: BIWEEKLY, ahead: ON_BIWEEKLY, editCancelled: MIXED })
+        await edit({ notes: 'Use the side gate' })
+        const sync = jobUpdates().find((u) => !('status' in (u.values as object)) && 'notes' in (u.values as object) && filtersOf(u).some((f) => f.col === 'cancel_reason'))
+        expect(sync?.values).toEqual({ notes: 'Use the side gate' })
+        expect(idsOf(sync!)).toEqual([EDITED[0].id])
       })
 
       it('when bringing them back fails, the schedule is not changed and the save rejects with that error', async () => {

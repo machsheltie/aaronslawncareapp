@@ -13,6 +13,7 @@ function fakeStore(opts: { sleep?: boolean } = {}) {
   const markers = new Map<string, string>()
   const skips = new Map<string, Set<string>>()
   const fail = { skips: false, hasAnyJob: false, insert: false, marker: false }
+  const revived: { scheduleId: string; dates: string[]; today: string; before: number }[] = []
   let nextId = 1
   const tick = () => (opts.sleep ? new Promise<void>((r) => setTimeout(r, 0)) : Promise.resolve())
 
@@ -40,8 +41,12 @@ function fakeStore(opts: { sleep?: boolean } = {}) {
       if (fail.marker) throw new Error('marker update failed')
       markers.set(scheduleId, date)
     },
+    async reviveEditCancelled(sched, wanted, today) {
+      await tick()
+      revived.push({ scheduleId: sched.id, dates: [...wanted].sort(), today, before: jobs.length })
+    },
   }
-  return { store, jobs, markers, skips, fail }
+  return { store, jobs, markers, skips, fail, revived }
 }
 
 function schedule(over: Partial<ScheduleToGenerate> = {}): ScheduleToGenerate {
@@ -99,6 +104,31 @@ describe('generateJobsForSchedule: first dates', () => {
     await generateJobsForSchedule(store, schedule(), '2026-06-03')
     expect(dates(jobs)).not.toContain('2026-06-10')
     expect(jobs).toHaveLength(4)
+  })
+})
+
+describe('generateJobsForSchedule: heals a half-finished edit (alc-8v3)', () => {
+  it('asks the store to bring back edit-cancelled visits on the dates the whole pattern needs, before it inserts', async () => {
+    const { store, revived, skips } = fakeStore()
+    skips.set('s1', new Set(['2026-06-10']))
+    // the marker is already at the end of the window: nothing new to insert, yet the pattern is still checked
+    await generateJobsForSchedule(store, schedule({ last_generated_date: '2026-07-01' }), '2026-06-03')
+    expect(revived).toEqual([
+      { scheduleId: 's1', dates: ['2026-06-03', '2026-06-17', '2026-06-24', '2026-07-01'], today: '2026-06-03', before: 0 },
+    ])
+  })
+
+  it('a failed revive stops the run before anything is inserted', async () => {
+    const { store, jobs } = fakeStore()
+    store.reviveEditCancelled = async () => { throw new Error('revive failed') }
+    await expect(generateJobsForSchedule(store, schedule(), '2026-06-03')).rejects.toThrow('revive failed')
+    expect(jobs).toHaveLength(0)
+  })
+
+  it('a one-time schedule has no pattern to heal', async () => {
+    const { store, revived } = fakeStore()
+    await generateJobsForSchedule(store, schedule({ frequency: 'one_time' }), '2026-06-03')
+    expect(revived).toHaveLength(0)
   })
 })
 

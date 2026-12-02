@@ -147,6 +147,7 @@ Reason (optional):`,
                     )}
                     <Link
                       to={`/schedules/${schedule.id}/edit`}
+                      aria-label={`Edit schedule: ${schedule.customers?.name ?? 'customer'}, ${serviceLabel}, ${freqLabel}`}
                       className="text-xs bg-gray-100 text-gray-700 px-2 py-1 rounded hover:bg-gray-200 transition-colors"
                     >
                       Edit
