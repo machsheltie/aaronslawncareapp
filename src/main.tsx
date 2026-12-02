@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import App from './App'
 import './styles/index.css'
+import { dropLegacyCaches } from './lib/legacyCaches'
 
 // Register service worker for PWA
 import { registerSW } from 'virtual:pwa-register'
@@ -17,6 +18,8 @@ const updateSW = registerSW({
     console.log('App ready to work offline')
   },
 })
+
+dropLegacyCaches()
 
 // Create React Query client
 const queryClient = new QueryClient({
