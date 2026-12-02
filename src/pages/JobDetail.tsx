@@ -6,6 +6,7 @@ import PaymentMethodModal from '@/components/payments/PaymentMethodModal'
 import PaymentForm from '@/components/payments/PaymentForm'
 import type { InvoiceWithCustomer } from '@/hooks/useInvoices'
 import { useQueryClient } from '@tanstack/react-query'
+import { addDays, formatDate, todayInLouisville } from '@/lib/dates'
 
 export default function JobDetail() {
   const { id } = useParams()
@@ -71,7 +72,7 @@ export default function JobDetail() {
             </span>
             {job.is_rescheduled && job.original_date && (
               <span className="text-xs px-2 py-0.5 rounded-full bg-yellow-100 text-yellow-700 font-medium">
-                Rescheduled from {new Date(job.original_date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
+                Rescheduled from {formatDate(job.original_date, { month: 'short', day: 'numeric' })}
               </span>
             )}
           </div>
@@ -80,9 +81,7 @@ export default function JobDetail() {
           {(job.status === 'scheduled' || job.status === 'in_progress') && (
             <button
               onClick={() => {
-                const tomorrow = new Date()
-                tomorrow.setDate(tomorrow.getDate() + 1)
-                setRescheduleDate(tomorrow.toISOString().split('T')[0])
+                setRescheduleDate(addDays(todayInLouisville(), 1))
                 setShowReschedule(true)
               }}
               className="bg-yellow-100 text-yellow-800 px-4 py-2 rounded-md text-sm font-medium hover:bg-yellow-200 transition-colors"
@@ -190,7 +189,7 @@ export default function JobDetail() {
         <Section title="Schedule">
           <InfoRow
             label="Date"
-            value={new Date(job.scheduled_date + 'T00:00:00').toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}
+            value={formatDate(job.scheduled_date, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}
           />
           {job.scheduled_time_start && (
             <InfoRow label="Time" value={`${job.scheduled_time_start.slice(0, 5)}${job.scheduled_time_end ? ' – ' + job.scheduled_time_end.slice(0, 5) : ''}`} />

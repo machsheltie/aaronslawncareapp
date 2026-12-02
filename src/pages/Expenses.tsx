@@ -1,12 +1,12 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useExpenses, EXPENSE_CATEGORIES } from '@/hooks/useExpenses'
+import { currentMonthInLouisville, formatDate } from '@/lib/dates'
 
 export default function Expenses() {
   const [category, setCategory] = useState('')
   const [month, setMonth] = useState(() => {
-    const now = new Date()
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+    return currentMonthInLouisville()
   })
 
   const { data: expenses, isLoading, error } = useExpenses({
@@ -97,7 +97,7 @@ export default function Expenses() {
                       )}
                     </div>
                     <p className="text-xs text-gray-500">
-                      {new Date(expense.date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                      {formatDate(expense.date, { month: 'short', day: 'numeric', year: 'numeric' })}
                     </p>
                   </div>
                   <span className="text-sm font-bold text-gray-800 ml-4">${Number(expense.amount).toFixed(2)}</span>

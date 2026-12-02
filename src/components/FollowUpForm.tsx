@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useCustomers } from '@/hooks/useCustomers'
 import { useCreateReminder } from '@/hooks/useReminders'
+import { addDays, todayInLouisville } from '@/lib/dates'
 
 interface FollowUpFormProps {
   defaultCustomerId?: string
@@ -16,9 +17,7 @@ export default function FollowUpForm({ defaultCustomerId, onClose }: FollowUpFor
   const [prospectName, setProspectName] = useState('')
   const [prospectPhone, setProspectPhone] = useState('')
   const [reminderDate, setReminderDate] = useState(() => {
-    const tomorrow = new Date()
-    tomorrow.setDate(tomorrow.getDate() + 1)
-    return tomorrow.toISOString().split('T')[0]
+    return addDays(todayInLouisville(), 1)
   })
   const [note, setNote] = useState('')
   const [search, setSearch] = useState('')

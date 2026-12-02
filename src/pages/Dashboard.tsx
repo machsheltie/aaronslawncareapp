@@ -9,9 +9,10 @@ import { useGenerateUpcomingJobs } from '@/hooks/useRecurringSchedules'
 import { useInvoices } from '@/hooks/useInvoices'
 import { useExpenses } from '@/hooks/useExpenses'
 import type { JobWithCustomer } from '@/hooks/useJobs'
+import { addDays, currentMonthInLouisville, formatDate, todayInLouisville } from '@/lib/dates'
 
 function getToday() {
-  return new Date().toISOString().split('T')[0]
+  return todayInLouisville()
 }
 
 export default function Dashboard() {
@@ -36,7 +37,7 @@ export default function Dashboard() {
   const paidTotal = paidInvoices?.reduce((sum, i) => sum + Number(i.total), 0) ?? 0
 
   // Expenses this month
-  const currentMonth = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`
+  const currentMonth = currentMonthInLouisville()
   const { data: monthExpenses } = useExpenses({ month: currentMonth })
   const expenseTotal = monthExpenses?.reduce((sum, e) => sum + Number(e.amount), 0) ?? 0
 
@@ -135,11 +136,11 @@ export default function Dashboard() {
         {reminders && reminders.filter(r => !r.is_completed).length > 0 && (
           <div className="space-y-2">
             {reminders.filter(r => !r.is_completed).map((rem) => {
-              const today = new Date().toISOString().split('T')[0]
+              const today = todayInLouisville()
               const isOverdue = rem.reminder_date < today
               const isUpcoming = rem.reminder_date > today
               const name = rem.customers?.name ?? rem.prospect_name ?? 'Unknown'
-              const dateLabel = new Date(rem.reminder_date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+              const dateLabel = formatDate(rem.reminder_date, { month: 'short', day: 'numeric' })
               return (
                 <div
                   key={rem.id}
@@ -189,9 +190,7 @@ export default function Dashboard() {
             {todayHasScheduled && (
               <button
                 onClick={() => {
-                  const tomorrow = new Date()
-                  tomorrow.setDate(tomorrow.getDate() + 1)
-                  setRainDayDate(tomorrow.toISOString().split('T')[0])
+                  setRainDayDate(addDays(todayInLouisville(), 1))
                   setShowRainDay(true)
                 }}
                 className="text-sm px-3 py-1 rounded-md font-medium transition-colors"
@@ -222,13 +221,13 @@ export default function Dashboard() {
               <button
                 onClick={() => {
                   if (!rainDayDate) return
-                  const today = new Date().toISOString().split('T')[0]
+                  const today = todayInLouisville()
                   rainDay.mutate(
                     { fromDate: today, toDate: rainDayDate },
                     {
                       onSuccess: (result) => {
                         setShowRainDay(false)
-                        const dateLabel = new Date(rainDayDate + 'T00:00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })
+                        const dateLabel = formatDate(rainDayDate, { weekday: 'long', month: 'long', day: 'numeric' })
                         alert(`${result.count} job${result.count !== 1 ? 's' : ''} moved to ${dateLabel}`)
                       },
                     }

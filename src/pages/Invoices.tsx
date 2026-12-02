@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useInvoices, useDeleteInvoice, PAYMENT_STATUS_OPTIONS } from '@/hooks/useInvoices'
 import MarkPaidModal from '@/components/payments/MarkPaidModal'
+import { formatDate, todayInLouisville } from '@/lib/dates'
 
 export default function Invoices() {
   const [statusFilter, setStatusFilter] = useState('')
@@ -92,7 +93,7 @@ export default function Invoices() {
         <div className="space-y-3">
           {invoices.map((invoice) => {
             const statusInfo = PAYMENT_STATUS_OPTIONS.find(s => s.value === invoice.payment_status)
-            const isOverdue = invoice.payment_status === 'unpaid' && new Date(invoice.due_date + 'T00:00:00') < new Date()
+            const isOverdue = invoice.payment_status === 'unpaid' && invoice.due_date < todayInLouisville()
 
             return (
               <div key={invoice.id} className="rounded-lg shadow-sm border border-green-200 p-4 hover:shadow-md transition-shadow" style={{ backgroundColor: '#c0efbf' }}>
@@ -111,8 +112,8 @@ export default function Invoices() {
                     </div>
                     <p className="text-sm text-gray-600">{invoice.customers?.name}</p>
                     <div className="flex gap-4 mt-1 text-xs text-gray-500">
-                      <span>{new Date(invoice.invoice_date + 'T00:00:00').toLocaleDateString()}</span>
-                      <span>Due: {new Date(invoice.due_date + 'T00:00:00').toLocaleDateString()}</span>
+                      <span>{formatDate(invoice.invoice_date)}</span>
+                      <span>Due: {formatDate(invoice.due_date)}</span>
                     </div>
                   </Link>
 

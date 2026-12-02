@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
 import { useEquipment, EQUIPMENT_TYPES } from '@/hooks/useEquipment'
+import { formatDate } from '@/lib/dates'
 
 export default function Equipment() {
   const { data: equipment, isLoading, error } = useEquipment()
@@ -56,7 +57,7 @@ export default function Equipment() {
                     )}
                     {item.warranty_expiry && (
                       <p className="text-xs text-gray-500">
-                        Warranty: {new Date(item.warranty_expiry + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
+                        Warranty: {formatDate(item.warranty_expiry, { month: 'short', day: 'numeric' })}
                       </p>
                     )}
                   </div>

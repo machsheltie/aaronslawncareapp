@@ -1,13 +1,14 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useEquipmentDetail, useLogMaintenance, EQUIPMENT_TYPES, MAINTENANCE_TYPES } from '@/hooks/useEquipment'
+import { formatDate, todayInLouisville } from '@/lib/dates'
 
 export default function EquipmentDetail() {
   const { id } = useParams()
   const { data: equipment, isLoading, error } = useEquipmentDetail(id)
   const logMaintenance = useLogMaintenance()
   const [showForm, setShowForm] = useState(false)
-  const [maintDate, setMaintDate] = useState(new Date().toISOString().split('T')[0])
+  const [maintDate, setMaintDate] = useState(todayInLouisville())
   const [maintType, setMaintType] = useState('general')
   const [maintCost, setMaintCost] = useState('')
   const [maintNotes, setMaintNotes] = useState('')
@@ -81,10 +82,10 @@ export default function EquipmentDetail() {
         <InfoRow label="Type" value={typeLabel} />
         {equipment.hours != null && <InfoRow label="Current Hours" value={`${equipment.hours} hrs`} />}
         {equipment.purchase_date && (
-          <InfoRow label="Purchased" value={new Date(equipment.purchase_date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })} />
+          <InfoRow label="Purchased" value={formatDate(equipment.purchase_date, { month: 'short', day: 'numeric', year: 'numeric' })} />
         )}
         {equipment.warranty_expiry && (
-          <InfoRow label="Warranty Expires" value={new Date(equipment.warranty_expiry + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })} />
+          <InfoRow label="Warranty Expires" value={formatDate(equipment.warranty_expiry, { month: 'short', day: 'numeric', year: 'numeric' })} />
         )}
         {equipment.notes && (
           <div>
@@ -189,7 +190,7 @@ export default function EquipmentDetail() {
       {equipment.maintenance_log && equipment.maintenance_log.length > 0 && (
         <div className="space-y-2">
           {[...equipment.maintenance_log]
-            .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+            .sort((a, b) => b.date.localeCompare(a.date))
             .map((log) => {
               const mtLabel = MAINTENANCE_TYPES.find(t => t.value === log.type)?.label ?? log.type
               return (
@@ -201,7 +202,7 @@ export default function EquipmentDetail() {
                   <div className="flex items-center justify-between mb-1">
                     <span className="text-sm font-semibold text-gray-800">{mtLabel}</span>
                     <span className="text-xs text-gray-500">
-                      {new Date(log.date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                      {formatDate(log.date, { month: 'short', day: 'numeric', year: 'numeric' })}
                     </span>
                   </div>
                   {log.cost != null && (

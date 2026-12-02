@@ -11,6 +11,7 @@ import { useCustomerServices } from '@/hooks/useCustomerServices'
 import { useCustomerComms, useAddComm, useDeleteComm } from '@/hooks/useCustomerComms'
 import { useInvoices, PAYMENT_STATUS_OPTIONS } from '@/hooks/useInvoices'
 import FollowUpForm from '@/components/FollowUpForm'
+import { formatDate } from '@/lib/dates'
 
 export default function CustomerDetail() {
   const { id } = useParams()
@@ -231,7 +232,7 @@ function ServiceHistory({ customerId }: { customerId: string }) {
 
   // Sort newest first
   const sorted = [...jobs].sort(
-    (a, b) => new Date(b.scheduled_date).getTime() - new Date(a.scheduled_date).getTime()
+    (a, b) => b.scheduled_date.localeCompare(a.scheduled_date)
   )
 
   return (
@@ -259,7 +260,7 @@ function ServiceHistory({ customerId }: { customerId: string }) {
             </div>
             <div className="flex items-center justify-between text-sm">
               <span className="text-gray-500">
-                {new Date(job.scheduled_date).toLocaleDateString()}
+                {formatDate(job.scheduled_date)}
               </span>
               <span className="text-gray-800 font-medium">
                 {price != null ? `$${Number(price).toFixed(2)}` : '—'}
@@ -428,7 +429,7 @@ function CustomerDocs({ customerId }: { customerId: string }) {
               </span>
             </div>
             <p className="text-xs text-gray-500">
-              {new Date(q.quote_date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+              {formatDate(q.quote_date, { month: 'short', day: 'numeric', year: 'numeric' })}
             </p>
           </div>
           <span className="text-sm font-bold text-gray-800 ml-4">${Number(q.total).toFixed(2)}</span>
@@ -453,7 +454,7 @@ function CustomerDocs({ customerId }: { customerId: string }) {
                 </span>
               </div>
               <p className="text-xs text-gray-500">
-                {new Date(inv.invoice_date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                {formatDate(inv.invoice_date, { month: 'short', day: 'numeric', year: 'numeric' })}
               </p>
             </div>
             <span className="text-sm font-bold text-gray-800 ml-4">${Number(inv.total).toFixed(2)}</span>

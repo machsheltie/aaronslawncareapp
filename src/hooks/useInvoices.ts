@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { invoiceErrorMessage } from '@/lib/invoiceErrorMessage'
 import type { Database } from '@/types/supabase'
+import { addDays, todayInLouisville } from '@/lib/dates'
 
 type Invoice = Database['public']['Tables']['invoices']['Row']
 type InvoiceInsert = Database['public']['Tables']['invoices']['Insert']
@@ -57,7 +58,7 @@ export function useInvoice(id: string | undefined) {
 
 // Generate next invoice number: INV-YYYYMMDD-NNN
 async function getNextInvoiceNumber(): Promise<string> {
-  const today = new Date().toISOString().split('T')[0].replace(/-/g, '')
+  const today = todayInLouisville().replace(/-/g, '')
   const prefix = `INV-${today}`
 
   const { data } = await api
@@ -89,15 +90,15 @@ export function useCreateInvoice() {
       const invoiceNumber = await getNextInvoiceNumber()
       const tax = input.tax ?? 0
       const total = input.subtotal + tax
-      const dueDate = new Date()
-      dueDate.setDate(dueDate.getDate() + (input.due_days ?? 30))
+      const invoiceDate = todayInLouisville()
+      const dueDate = addDays(invoiceDate, input.due_days ?? 30)
 
       const invoice: InvoiceInsert = {
         customer_id: input.customer_id,
         job_id: input.job_id || null,
         invoice_number: invoiceNumber,
-        invoice_date: new Date().toISOString().split('T')[0],
-        due_date: dueDate.toISOString().split('T')[0],
+        invoice_date: invoiceDate,
+        due_date: dueDate,
         subtotal: input.subtotal,
         tax,
         total,

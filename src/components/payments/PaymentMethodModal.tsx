@@ -9,6 +9,7 @@ import {
 import { getServiceLabels } from '@/hooks/useJobs'
 import type { JobWithCustomer } from '@/hooks/useJobs'
 import { normalizeToE164 } from '@/lib/phone'
+import { todayInLouisville } from '@/lib/dates'
 
 type Props = {
   isOpen: boolean
@@ -52,7 +53,7 @@ export default function PaymentMethodModal({
   const hasPhone = Boolean(phone)
 
   const amount = Number(job.actual_price ?? job.estimated_price ?? 0)
-  const notes = `${getServiceLabels(job.service_type)} — ${new Date().toISOString().split('T')[0]}`
+  const notes = `${getServiceLabels(job.service_type)} — ${todayInLouisville()}`
 
   const disabled = state.kind === 'loading' || state.kind === 'success'
 

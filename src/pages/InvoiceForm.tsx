@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { useCreateInvoice } from '@/hooks/useInvoices'
 import { useCustomers } from '@/hooks/useCustomers'
 import { useJobs, SERVICE_TYPES } from '@/hooks/useJobs'
+import { formatDate } from '@/lib/dates'
 
 const invoiceSchema = z.object({
   customer_id: z.string().min(1, 'Select a customer'),
@@ -103,7 +104,7 @@ export default function InvoiceForm() {
                 const serviceLabel = SERVICE_TYPES.find(s => s.value === j.service_type)?.label ?? j.service_type
                 return (
                   <option key={j.id} value={j.id}>
-                    {serviceLabel} — {new Date(j.scheduled_date + 'T00:00:00').toLocaleDateString()}
+                    {serviceLabel} — {formatDate(j.scheduled_date)}
                     {j.actual_price ? ` ($${Number(j.actual_price).toFixed(2)})` : j.estimated_price ? ` (~$${Number(j.estimated_price).toFixed(2)})` : ''}
                   </option>
                 )

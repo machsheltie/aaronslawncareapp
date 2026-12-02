@@ -113,7 +113,7 @@ async function listen(server: http.Server): Promise<string> {
 }
 
 async function setup(
-  opts: { stripe?: boolean; webhookSecret?: boolean; photoSecret?: boolean; failInvoiceUpdates?: boolean } = {},
+  opts: { stripe?: boolean; webhookSecret?: boolean; photoSecret?: boolean; failInvoiceUpdates?: boolean; now?: Date } = {},
 ) {
   const fake = fakeStripe();
   const config: Config = {
@@ -149,7 +149,7 @@ async function setup(
         resolveUser: (token) => getSessionUser(db, token, new Date()),
         routes: (r) => {
           registerAuthRoutes(r, { db, config });
-          registerStripeRoutes(r, { db: routeDb, config, stripe: opts.stripe === false ? null : fake.stripe, publicOrigin: ORIGIN });
+          registerStripeRoutes(r, { db: routeDb, config, stripe: opts.stripe === false ? null : fake.stripe, publicOrigin: ORIGIN, now: () => opts.now ?? new Date() });
         },
       }),
     ),
@@ -242,7 +242,8 @@ async function invoiceRow(db: TestDb, id: string) {
 }
 
 const NEW_ID = '11111111-1111-4111-8111-111111111111';
-const todayStamp = () => new Date().toISOString().slice(0, 10).replace(/-/g, '');
+// A fixed clock for the send-invoice tests: 2026-12-02T03:30Z is Dec 1, 10:30 pm in Louisville.
+const LATE_EVENING = new Date('2026-12-02T03:30:00Z');
 
 // ---------- create-payment-intent ----------
 
@@ -477,7 +478,7 @@ test('create-payment-intent fails 500 without a client secret when the intent id
 // ---------- send-invoice ----------
 
 test('send-invoice {invoiceId, jobData} creates the Stripe invoice and inserts the app invoice row', async () => {
-  const { db, fake, sendInvoice } = await setup();
+  const { db, fake, sendInvoice } = await setup({ now: LATE_EVENING });
   const customer = await insertCustomer(db);
   const job = await insertJob(db, customer, 'mowing, leaf_removal,custom_thing');
 
@@ -516,13 +517,12 @@ test('send-invoice {invoiceId, jobData} creates the Stripe invoice and inserts t
   assert.deepEqual(fake.find('invoices.finalizeInvoice')[0].args, ['in_test_1']);
 
   const row = await invoiceRow(db, NEW_ID);
-  const due = new Date();
-  due.setUTCDate(due.getUTCDate() + 7);
   assert.equal(row.customer_id, customer);
   assert.equal(row.job_id, job);
-  assert.equal(row.invoice_number, `INV-${todayStamp()}-001`);
-  assert.equal(row.invoice_date, new Date().toISOString().slice(0, 10));
-  assert.equal(row.due_date, due.toISOString().slice(0, 10));
+  // At 03:30Z on Dec 2 it is still Dec 1 in Louisville: the date and the number say Dec 1.
+  assert.equal(row.invoice_number, 'INV-20261201-001');
+  assert.equal(row.invoice_date, '2026-12-01');
+  assert.equal(row.due_date, '2026-12-08');
   assert.equal(row.subtotal, 60.25);
   assert.equal(row.tax, 0);
   assert.equal(row.total, 60.25);
@@ -538,13 +538,48 @@ test('send-invoice {invoiceId, jobData} creates the Stripe invoice and inserts t
   });
   assert.equal(second.status, 200);
   const row2 = await invoiceRow(db, '22222222-2222-4222-8222-222222222222');
-  assert.equal(row2.invoice_number, `INV-${todayStamp()}-002`);
+  assert.equal(row2.invoice_number, 'INV-20261201-002');
+  assert.equal(row2.invoice_date, '2026-12-01');
+  assert.equal(row2.due_date, '2026-12-15'); // due_days 14
   assert.equal(row2.job_id, null);
   assert.equal(row2.notes, null);
   assert.equal(fake.find('customers.create').length, 1);
   assert.deepEqual(fake.find('customers.retrieve').map((c) => c.args[0]), ['cus_new']);
   assert.equal((fake.find('invoices.create')[1].args[0] as { days_until_due: number }).days_until_due, 14);
   assert.equal((fake.find('invoiceItems.create')[1].args[0] as { description: string }).description, 'Lawn care service');
+});
+
+test('send-invoice dates follow Louisville time: 8:30 pm EDT, and due dates across a DST change', async () => {
+  // 2026-06-04T00:30Z is Jun 3, 8:30 pm EDT.
+  const evening = await setup({ now: new Date('2026-06-04T00:30:00Z') });
+  const c1 = await insertCustomer(evening.db);
+  const r1 = await evening.sendInvoice({ invoiceId: NEW_ID, jobData: { customer_id: c1, service_type: '', amount: 10, due_days: 30 } });
+  assert.equal(r1.status, 200);
+  const row1 = await invoiceRow(evening.db, NEW_ID);
+  assert.equal(row1.invoice_number, 'INV-20260603-001');
+  assert.equal(row1.invoice_date, '2026-06-03');
+  assert.equal(row1.due_date, '2026-07-03');
+
+  // Mar 5 + 7 days crosses the spring-forward change (Mar 8): the due date is still exactly 7 days on.
+  const spring = await setup({ now: new Date('2026-03-05T15:00:00Z') });
+  const c2 = await insertCustomer(spring.db);
+  await spring.sendInvoice({ invoiceId: NEW_ID, jobData: { customer_id: c2, service_type: '', amount: 10 } });
+  const row2 = await invoiceRow(spring.db, NEW_ID);
+  assert.equal(row2.invoice_date, '2026-03-05');
+  assert.equal(row2.due_date, '2026-03-12');
+
+  // Oct 28 + 7 crosses the fall-back change (Nov 1). Dec 31 at 11 pm Louisville is still Dec 31.
+  const fall = await setup({ now: new Date('2026-10-28T15:00:00Z') });
+  const c3 = await insertCustomer(fall.db);
+  await fall.sendInvoice({ invoiceId: NEW_ID, jobData: { customer_id: c3, service_type: '', amount: 10 } });
+  assert.equal((await invoiceRow(fall.db, NEW_ID)).due_date, '2026-11-04');
+  const newYear = await setup({ now: new Date('2027-01-01T04:00:00Z') });
+  const c4 = await insertCustomer(newYear.db);
+  await newYear.sendInvoice({ invoiceId: NEW_ID, jobData: { customer_id: c4, service_type: '', amount: 10 } });
+  const row4 = await invoiceRow(newYear.db, NEW_ID);
+  assert.equal(row4.invoice_number, 'INV-20261231-001');
+  assert.equal(row4.invoice_date, '2026-12-31');
+  assert.equal(row4.due_date, '2027-01-07');
 });
 
 test('send-invoice uses a placeholder email and patches an existing Stripe customer that has none', async () => {

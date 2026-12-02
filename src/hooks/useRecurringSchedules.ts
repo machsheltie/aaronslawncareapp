@@ -1,5 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import { todayInLouisville } from '@/lib/dates'
+import { scheduleDatesToGenerate } from '@/lib/recurrence'
 import type { Database } from '@/types/supabase'
 
 type RecurringSchedule = Database['public']['Tables']['recurring_schedules']['Row']
@@ -120,7 +122,7 @@ export function useDeleteRecurringSchedule() {
     mutationFn: async ({ id, cancelFutureJobs }: { id: string; cancelFutureJobs: boolean }) => {
       if (cancelFutureJobs) {
         // Cancel all future scheduled jobs for this recurring schedule
-        const today = new Date().toISOString().split('T')[0]
+        const today = todayInLouisville()
         await api
           .from('jobs')
           .update({ status: 'cancelled' })
@@ -174,62 +176,22 @@ async function generateJobsForSchedule(schedule: RecurringSchedule) {
     .eq('recurring_schedule_id', schedule.id)
   const skipDates = new Set((skips ?? []).map((s: any) => s.skip_date))
 
-  // Calculate dates for the next 4 weeks
-  const today = new Date()
-  const fourWeeksOut = new Date(today)
-  fourWeeksOut.setDate(fourWeeksOut.getDate() + 28)
-
-  const startFrom = schedule.last_generated_date
-    ? new Date(schedule.last_generated_date + 'T00:00:00')
-    : new Date(schedule.start_date + 'T00:00:00')
-
-  // Move startFrom to next occurrence if it's in the past
-  const cursor = new Date(startFrom)
-  if (cursor < today) {
-    // Advance to today or next occurrence
-    while (cursor < today) {
-      advanceDate(cursor, schedule.frequency)
-    }
-  }
-
-  const jobsToCreate: Array<{
-    customer_id: string
-    service_type: string
-    scheduled_date: string
-    scheduled_time_start: string | null
-    estimated_price: number | null
-    notes: string | null
-    customer_instructions: string | null
-    recurring_schedule_id: string
-  }> = []
-
-  while (cursor <= fourWeeksOut) {
-    // Check end date
-    if (schedule.end_date && cursor > new Date(schedule.end_date + 'T00:00:00')) break
-
-    const dateStr = cursor.toISOString().split('T')[0]
-
-    // Skip if in skip list
-    if (!skipDates.has(dateStr)) {
-      jobsToCreate.push({
-        customer_id: schedule.customer_id,
-        service_type: schedule.service_type,
-        scheduled_date: dateStr,
-        scheduled_time_start: schedule.preferred_time,
-        estimated_price: schedule.estimated_price,
-        notes: schedule.notes,
-        customer_instructions: schedule.customer_instructions,
-        recurring_schedule_id: schedule.id,
-      })
-    }
-
-    advanceDate(cursor, schedule.frequency)
-  }
+  // Dates for the next 4 weeks, as Louisville calendar dates (date-only math, DST-safe)
+  const dates = scheduleDatesToGenerate(schedule, skipDates as Set<string>, todayInLouisville(), 28)
+  const jobsToCreate = dates.map((dateStr) => ({
+    customer_id: schedule.customer_id,
+    service_type: schedule.service_type,
+    scheduled_date: dateStr,
+    scheduled_time_start: schedule.preferred_time,
+    estimated_price: schedule.estimated_price,
+    notes: schedule.notes,
+    customer_instructions: schedule.customer_instructions,
+    recurring_schedule_id: schedule.id,
+  }))
 
   if (jobsToCreate.length === 0) return
 
   // Check for existing jobs to avoid duplicates
-  const dates = jobsToCreate.map(j => j.scheduled_date)
   const { data: existing } = await api
     .from('jobs')
     .select('scheduled_date')
@@ -250,20 +212,6 @@ async function generateJobsForSchedule(schedule: RecurringSchedule) {
     .from('recurring_schedules')
     .update({ last_generated_date: lastDate })
     .eq('id', schedule.id)
-}
-
-function advanceDate(date: Date, frequency: string) {
-  switch (frequency) {
-    case 'weekly':
-      date.setDate(date.getDate() + 7)
-      break
-    case 'biweekly':
-      date.setDate(date.getDate() + 14)
-      break
-    case 'monthly':
-      date.setMonth(date.getMonth() + 1)
-      break
-  }
 }
 
 // Call this on app load to keep schedules populated

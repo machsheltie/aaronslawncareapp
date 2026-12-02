@@ -7,6 +7,7 @@ import { useExpenses, useCreateExpense, useUpdateExpense, useDeleteExpense, EXPE
 import { api } from '@/lib/api'
 import { compressImage } from '@/lib/compressImage'
 import { safeFileExt } from '@/lib/fileExt'
+import { todayInLouisville } from '@/lib/dates'
 
 const expenseSchema = z.object({
   date: z.string().min(1, 'Date is required'),
@@ -39,7 +40,7 @@ export default function ExpenseForm() {
   } = useForm<ExpenseFormData>({
     resolver: zodResolver(expenseSchema),
     defaultValues: {
-      date: new Date().toISOString().split('T')[0],
+      date: todayInLouisville(),
       category: 'gas',
     },
   })

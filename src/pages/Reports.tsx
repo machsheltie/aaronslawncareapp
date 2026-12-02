@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useReportStats } from '@/hooks/useReports'
 import { SERVICE_TYPES } from '@/hooks/useJobs'
+import { firstOfMonthsAgo, formatMonth, todayInLouisville } from '@/lib/dates'
 
 function exportCsv(stats: { totalRevenue: number; outstandingAmount: number; jobsCompleted: number; jobsScheduled: number; activeCustomers: number; revenueByMonth: { month: string; total: number }[]; jobsByService: { service: string; count: number }[] }, from: string, to: string) {
   const lines: string[] = []
@@ -16,7 +17,7 @@ function exportCsv(stats: { totalRevenue: number; outstandingAmount: number; job
   lines.push('Revenue by Month')
   lines.push('Month,Revenue')
   stats.revenueByMonth.forEach(r => {
-    const label = new Date(r.month + '-01T00:00:00').toLocaleDateString('en-US', { year: 'numeric', month: 'short' })
+    const label = formatMonth(r.month, { year: 'numeric', month: 'short' })
     lines.push(`${label},$${r.total.toFixed(2)}`)
   })
   lines.push('')
@@ -37,10 +38,8 @@ function exportCsv(stats: { totalRevenue: number; outstandingAmount: number; job
 }
 
 export default function Reports() {
-  const now = new Date()
-  const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1)
-  const [from, setFrom] = useState(sixMonthsAgo.toISOString().split('T')[0])
-  const [to, setTo] = useState(now.toISOString().split('T')[0])
+  const [from, setFrom] = useState(() => firstOfMonthsAgo(5))
+  const [to, setTo] = useState(() => todayInLouisville())
 
   const { data: stats, isLoading } = useReportStats({ from, to })
 
@@ -101,7 +100,7 @@ export default function Reports() {
                 {stats.revenueByMonth.map(({ month, total }) => {
                   const maxRevenue = Math.max(...stats.revenueByMonth.map(r => r.total))
                   const pct = maxRevenue > 0 ? (total / maxRevenue) * 100 : 0
-                  const label = new Date(month + '-01T00:00:00').toLocaleDateString('en-US', { year: 'numeric', month: 'short' })
+                  const label = formatMonth(month, { year: 'numeric', month: 'short' })
                   return (
                     <div key={month}>
                       <div className="flex justify-between text-sm mb-1">

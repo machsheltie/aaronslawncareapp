@@ -4,6 +4,7 @@ import type { Db } from '../db.ts';
 import type { Config } from '../config.ts';
 import { HttpError, type Reply, type Router } from '../http/router.ts';
 import { photoLinkSig } from '../storage/routes.ts';
+import { addDays, todayInLouisville } from '../dates.ts';
 
 type Metadata = Record<string, string>;
 
@@ -89,8 +90,6 @@ function getServiceLabels(serviceType: string): string {
     .join(', ');
 }
 
-const isoDate = (d: Date) => d.toISOString().split('T')[0];
-
 type JobData = {
   customer_id: string;
   job_id?: string;
@@ -118,9 +117,10 @@ type InvoiceObject = {
 
 export function registerStripeRoutes(
   r: Router,
-  deps: { db: Db; config: Config; stripe: StripeLike | null; publicOrigin: string },
+  deps: { db: Db; config: Config; stripe: StripeLike | null; publicOrigin: string; now?: () => Date },
 ): void {
   const { db, config, publicOrigin } = deps;
+  const now = deps.now ?? (() => new Date());
 
   function requireStripe(): StripeLike {
     if (!config.stripe || !deps.stripe) throw new HttpError(503, 'STRIPE_UNCONFIGURED', 'Payments are not configured');
@@ -243,7 +243,7 @@ export function registerStripeRoutes(
   // ---------- send-invoice (was send-invoice-sms) ----------
 
   async function getNextInvoiceNumber(): Promise<string> {
-    const prefix = `INV-${isoDate(new Date()).replace(/-/g, '')}`;
+    const prefix = `INV-${todayInLouisville(now()).replace(/-/g, '')}`;
     const { rows } = await db.query<{ invoice_number: string }>(
       'select invoice_number from invoices where invoice_number like $1 order by invoice_number desc limit 1',
       [`${prefix}%`],
@@ -363,9 +363,9 @@ export function registerStripeRoutes(
     });
     const finalized = await stripe.invoices.finalizeInvoice(createdInvoice.id!);
 
-    const today = new Date();
-    const dueDate = new Date();
-    dueDate.setUTCDate(dueDate.getUTCDate() + due_days);
+    // Calendar dates (invoice date, due date, invoice number) are Louisville dates, not UTC dates.
+    const invoiceDate = todayInLouisville(now());
+    const dueDate = addDays(invoiceDate, due_days);
     const invoiceNumber = await getNextInvoiceNumber();
 
     await db.query(
@@ -377,8 +377,8 @@ export function registerStripeRoutes(
         customer_id,
         job_id ?? null,
         invoiceNumber,
-        isoDate(today),
-        isoDate(dueDate),
+        invoiceDate,
+        dueDate,
         amount,
         notes ?? null,
         finalized.id ?? null,

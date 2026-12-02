@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import { firstOfMonthsAgo, todayInLouisville } from '@/lib/dates'
 
 export interface ReportStats {
   totalRevenue: number
@@ -15,9 +16,8 @@ export function useReportStats(dateRange?: { from: string; to: string }) {
   return useQuery({
     queryKey: ['reports', dateRange],
     queryFn: async (): Promise<ReportStats> => {
-      const now = new Date()
-      const from = dateRange?.from ?? new Date(now.getFullYear(), now.getMonth() - 5, 1).toISOString().split('T')[0]
-      const to = dateRange?.to ?? now.toISOString().split('T')[0]
+      const from = dateRange?.from ?? firstOfMonthsAgo(5)
+      const to = dateRange?.to ?? todayInLouisville()
 
       // Fetch invoices
       const { data: invoices } = await api

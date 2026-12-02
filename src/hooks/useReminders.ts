@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import type { Database } from '@/types/supabase'
+import { startOfLouisvilleDay, todayInLouisville } from '@/lib/dates'
 
 type Reminder = Database['public']['Tables']['follow_up_reminders']['Row']
 type ReminderInsert = Database['public']['Tables']['follow_up_reminders']['Insert']
@@ -10,7 +11,7 @@ export type ReminderWithCustomer = Reminder & {
 }
 
 function getToday() {
-  return new Date().toISOString().split('T')[0]
+  return todayInLouisville()
 }
 
 /** Fetch all incomplete reminders (overdue, today, and upcoming) + completed today */
@@ -33,7 +34,7 @@ export function useTodayReminders() {
         .from('follow_up_reminders')
         .select('*, customers(name, phone)')
         .eq('is_completed', true)
-        .gte('completed_at', today + 'T00:00:00')
+        .gte('completed_at', startOfLouisvilleDay(today))
         .order('completed_at', { ascending: false })
       if (e2) throw e2
 

@@ -1,5 +1,6 @@
 import jsPDF from 'jspdf'
 import type { InvoiceWithCustomer } from '@/hooks/useInvoices'
+import { formatDate } from '@/lib/dates'
 
 export function generateInvoicePdf(invoice: InvoiceWithCustomer) {
   const doc = new jsPDF()
@@ -42,11 +43,11 @@ export function generateInvoicePdf(invoice: InvoiceWithCustomer) {
   doc.setFont('helvetica', 'bold')
   doc.text(invoice.invoice_number, pageWidth - 14, 65, { align: 'right' })
   doc.text(
-    new Date(invoice.invoice_date + 'T00:00:00').toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }),
+    formatDate(invoice.invoice_date, { year: 'numeric', month: 'long', day: 'numeric' }),
     pageWidth - 14, 72, { align: 'right' }
   )
   doc.text(
-    new Date(invoice.due_date + 'T00:00:00').toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }),
+    formatDate(invoice.due_date, { year: 'numeric', month: 'long', day: 'numeric' }),
     pageWidth - 14, 79, { align: 'right' }
   )
 

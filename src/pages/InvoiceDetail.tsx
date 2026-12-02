@@ -6,6 +6,7 @@ import MarkPaidModal from '@/components/payments/MarkPaidModal'
 import { useQueryClient } from '@tanstack/react-query'
 import { downloadInvoicePdf } from '@/lib/generateInvoicePdf'
 import { normalizeToE164 } from '@/lib/phone'
+import { formatDate, todayInLouisville } from '@/lib/dates'
 
 export default function InvoiceDetail() {
   const { id } = useParams()
@@ -73,7 +74,7 @@ export default function InvoiceDetail() {
   }
 
   const statusInfo = PAYMENT_STATUS_OPTIONS.find(s => s.value === invoice.payment_status)
-  const isOverdue = invoice.payment_status === 'unpaid' && new Date(invoice.due_date + 'T00:00:00') < new Date()
+  const isOverdue = invoice.payment_status === 'unpaid' && invoice.due_date < todayInLouisville()
 
   return (
     <div className="max-w-2xl mx-auto">
@@ -133,11 +134,11 @@ export default function InvoiceDetail() {
         <Section title="Dates">
           <InfoRow
             label="Invoice Date"
-            value={new Date(invoice.invoice_date + 'T00:00:00').toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}
+            value={formatDate(invoice.invoice_date, { year: 'numeric', month: 'long', day: 'numeric' })}
           />
           <InfoRow
             label="Due Date"
-            value={new Date(invoice.due_date + 'T00:00:00').toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}
+            value={formatDate(invoice.due_date, { year: 'numeric', month: 'long', day: 'numeric' })}
           />
           {invoice.paid_at && (
             <InfoRow label="Paid On" value={new Date(invoice.paid_at).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })} />

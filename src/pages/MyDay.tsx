@@ -12,9 +12,10 @@ import { useSkipWeek } from '@/hooks/useRecurringSchedules'
 import { geocodeAddress, optimizeRoute, openInMapsApp } from '@/lib/routeOptimizer'
 import type { Stop } from '@/lib/routeOptimizer'
 import type { JobWithCustomer } from '@/hooks/useJobs'
+import { addDays, formatDate, todayInLouisville } from '@/lib/dates'
 
 function getToday() {
-  return new Date().toISOString().split('T')[0]
+  return todayInLouisville()
 }
 
 type WorkflowState =
@@ -218,7 +219,7 @@ export default function MyDay() {
           <div>
             <h2 className="text-2xl font-bold text-gray-800">My Day</h2>
             <p className="text-sm text-gray-500">
-              {new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}
+              {formatDate(todayInLouisville(), { weekday: 'long', month: 'long', day: 'numeric' })}
             </p>
           </div>
           <div className="flex gap-2">
@@ -234,9 +235,7 @@ export default function MyDay() {
             {totalCount > 0 && sortedJobs.some(j => j.status === 'scheduled') && (
               <button
                 onClick={() => {
-                  const tomorrow = new Date()
-                  tomorrow.setDate(tomorrow.getDate() + 1)
-                  setRainDayDate(tomorrow.toISOString().split('T')[0])
+                  setRainDayDate(addDays(todayInLouisville(), 1))
                   setShowRainDay(true)
                 }}
                 className="px-3 py-2 rounded-md text-sm font-medium transition-colors"
@@ -387,7 +386,7 @@ export default function MyDay() {
                   {
                     onSuccess: (result) => {
                       setShowRainDay(false)
-                      const dateLabel = new Date(rainDayDate + 'T00:00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })
+                      const dateLabel = formatDate(rainDayDate, { weekday: 'long', month: 'long', day: 'numeric' })
                       alert(`${result.count} job${result.count !== 1 ? 's' : ''} moved to ${dateLabel}`)
                       refetch()
                     },
@@ -688,7 +687,7 @@ export default function MyDay() {
                     <p className="text-xs text-gray-500">{job.customers?.name}</p>
                     {job.is_rescheduled && job.original_date && (
                       <p className="text-[10px] text-yellow-600">
-                        Originally {new Date(job.original_date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
+                        Originally {formatDate(job.original_date, { month: 'short', day: 'numeric' })}
                       </p>
                     )}
                   </div>
@@ -725,9 +724,7 @@ export default function MyDay() {
                     <>
                       <button
                         onClick={() => {
-                          const tomorrow = new Date()
-                          tomorrow.setDate(tomorrow.getDate() + 1)
-                          setRescheduleDate(tomorrow.toISOString().split('T')[0])
+                          setRescheduleDate(addDays(todayInLouisville(), 1))
                           setRescheduleJobId(job.id)
                         }}
                         className="px-3 py-2.5 border border-yellow-300 text-yellow-700 rounded-md text-sm font-medium hover:bg-yellow-100 transition-colors"
@@ -866,9 +863,7 @@ function ConvertQuoteModal({
     if (addressMatch) setAddress(addressMatch[1])
     if (job.service_type) setServiceType(job.service_type)
     // Default to next week
-    const next = new Date()
-    next.setDate(next.getDate() + 7)
-    setSchedDate(next.toISOString().split('T')[0])
+    setSchedDate(addDays(todayInLouisville(), 7))
   }, [job])
 
   if (!job) return null

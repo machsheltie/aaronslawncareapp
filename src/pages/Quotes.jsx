@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from "react";
 import { api } from '@/lib/api'
+import { formatDate, todayInLouisville } from "@/lib/dates";
 
 const BRAND = {
   darkGreen: "#1B5E20",
@@ -23,12 +24,12 @@ const LOGO_SRC = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAASwAAAEsCAIAAAD2
 
 const generateQuoteNumber = () => {
   const num = Math.floor(Math.random() * 400) + 100;
-  const year = new Date().getFullYear();
+  const year = todayInLouisville().slice(0, 4);
   return `ALC-${year}-${num}`;
 };
 
 const todayFormatted = () => {
-  return new Date().toLocaleDateString("en-US", {
+  return formatDate(todayInLouisville(), {
     year: "numeric",
     month: "long",
     day: "numeric",
@@ -36,7 +37,7 @@ const todayFormatted = () => {
 };
 
 const todayISO = () => {
-  return new Date().toISOString().split("T")[0];
+  return todayInLouisville();
 };
 
 const formatMoney = (val) => {
@@ -416,7 +417,7 @@ const QuoteGenerator = () => {
     customerName,
     customerAddress,
     quoteNumber,
-    dateFormatted: new Date(quoteDate + "T12:00:00").toLocaleDateString("en-US", {
+    dateFormatted: formatDate(quoteDate, {
       year: "numeric",
       month: "long",
       day: "numeric",
