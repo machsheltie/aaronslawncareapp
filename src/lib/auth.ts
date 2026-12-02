@@ -19,11 +19,63 @@ function notify(user: AppUser | null) {
 // Any 401 from the API means the session is gone.
 onUnauthenticated(() => notify(null))
 
+/** The server could not answer the session check (offline, weak signal, 5xx, bad reply). */
+export class ServerUnreachableError extends Error {
+  constructor() {
+    super("Can't reach the server. Check your connection.")
+    this.name = 'ServerUnreachableError'
+  }
+}
+
+/**
+ * The current user, or null only when the server says there is no session (401).
+ * Anything else that is not a good answer throws ServerUnreachableError, so a weak signal
+ * is never mistaken for being signed out.
+ */
 export async function getSession(): Promise<AppUser | null> {
-  const res = await apiFetch('/api/auth/session')
-  if (!res.ok) return null
-  const json = await res.json()
-  return json?.user ?? null
+  let res: Response
+  try {
+    res = await apiFetch('/api/auth/session')
+  } catch {
+    throw new ServerUnreachableError()
+  }
+  if (res.status === 401) return null
+  if (!res.ok) throw new ServerUnreachableError()
+  let json: any
+  try {
+    json = await res.json()
+  } catch {
+    throw new ServerUnreachableError()
+  }
+  const u = json?.user
+  if (u == null) return null
+  if (typeof u.id !== 'string' || typeof u.email !== 'string') throw new ServerUnreachableError()
+  return { id: u.id, email: u.email }
+}
+
+export type SessionCheck = { status: 'ok'; user: AppUser | null } | { status: 'unreachable' }
+
+export const SESSION_RETRY_DELAYS_MS = [1000, 2000, 4000]
+
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+/**
+ * getSession, retried after each of `delays` while the server is unreachable.
+ * Resolves 'unreachable' once every try has failed; never rejects for a ServerUnreachableError.
+ */
+export async function checkSessionWithRetry(
+  delays: number[] = SESSION_RETRY_DELAYS_MS,
+  sleep: (ms: number) => Promise<void> = wait
+): Promise<SessionCheck> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return { status: 'ok', user: await getSession() }
+    } catch (e) {
+      if (!(e instanceof ServerUnreachableError)) throw e
+      if (attempt >= delays.length) return { status: 'unreachable' }
+      await sleep(delays[attempt])
+    }
+  }
 }
 
 export async function signIn(email: string, password: string): Promise<{ error: Error | null }> {

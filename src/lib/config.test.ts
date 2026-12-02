@@ -1,10 +1,7 @@
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-
-const root = resolve(__dirname, '../..')
-const netlify = readFileSync(resolve(root, 'netlify.toml'), 'utf8')
-const vite = readFileSync(resolve(root, 'vite.config.ts'), 'utf8')
+// Vite ?raw imports: the files' text, typed by vite/client (the app has no @types/node).
+import netlify from '../../netlify.toml?raw'
+import vite from '../../vite.config.ts?raw'
 
 describe('netlify.toml', () => {
   it('proxies /api/* to Railway before the SPA fallback', () => {

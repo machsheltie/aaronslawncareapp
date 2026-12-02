@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import { invoiceErrorMessage } from '@/lib/invoiceErrorMessage'
 import type { Database } from '@/types/supabase'
 
 type Invoice = Database['public']['Tables']['invoices']['Row']
@@ -180,29 +181,18 @@ export function useCreateStripeInvoice() {
       const { data, error } = await api.functions.invoke('send-invoice-sms', {
         body: input,
       })
-      // When the edge function returns a non-2xx, api-js surfaces a
-      // FunctionsHttpError with a generic message and stashes the raw
-      // Response on `error.context`. Parse the body so the user sees the
-      // real failure (Stripe rejection, missing customer, etc.) instead of
-      // "Edge Function returned a non-2xx status code".
+      // A non-2xx comes back as an ApiError with the raw Response on `error.context`. Show
+      // the real failure (Stripe rejection, missing customer, server error) from its body,
+      // never the raw body itself.
       if (error) {
         const ctx = (error as { context?: Response }).context
         if (ctx && typeof ctx.text === 'function') {
-          try {
-            const raw = await ctx.text()
-            try {
-              const parsed = JSON.parse(raw) as { error?: string }
-              if (parsed?.error) throw new Error(parsed.error)
-            } catch {
-              if (raw) throw new Error(raw)
-            }
-          } catch (inner) {
-            if (inner instanceof Error) throw inner
-          }
+          const raw = await ctx.text().catch(() => '')
+          throw new Error(invoiceErrorMessage(raw))
         }
         throw error
       }
-      if (data?.error && !data?.alreadyPaid) throw new Error(data.error)
+      if (data?.error && !data?.alreadyPaid) throw new Error(invoiceErrorMessage(JSON.stringify(data)))
       return data as CreateStripeInvoiceResult
     },
     onSuccess: () => {

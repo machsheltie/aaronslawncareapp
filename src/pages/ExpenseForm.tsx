@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { useExpenses, useCreateExpense, useUpdateExpense, useDeleteExpense, EXPENSE_CATEGORIES } from '@/hooks/useExpenses'
 import { api } from '@/lib/api'
 import { compressImage } from '@/lib/compressImage'
+import { safeFileExt } from '@/lib/fileExt'
 
 const expenseSchema = z.object({
   date: z.string().min(1, 'Date is required'),
@@ -60,7 +61,7 @@ export default function ExpenseForm() {
     setUploading(true)
     try {
       const compressed = await compressImage(receiptFile)
-      const ext = compressed.name.split('.').pop() ?? 'jpg'
+      const ext = safeFileExt(compressed.name)
       const path = `receipts/${Date.now()}.${ext}`
       const { error } = await api.storage.from('receipts').upload(path, compressed)
       if (error) throw error

@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { compressImage } from '@/lib/compressImage'
 import type { Database } from '@/types/supabase'
+import { safeFileExt } from '@/lib/fileExt'
 
 type Photo = Database['public']['Tables']['photos']['Row']
 
@@ -48,7 +49,7 @@ export function useUploadPhoto() {
       const compressed = await compressImage(file)
 
       // Generate unique storage path
-      const ext = compressed.name.split('.').pop() || 'jpg'
+      const ext = safeFileExt(compressed.name)
       const path = `${jobId}/${Date.now()}-${photoType}.${ext}`
 
       // Upload to Supabase Storage
@@ -96,7 +97,7 @@ export function useUploadCustomerPhoto() {
       photoType: PhotoType
     }) => {
       const compressed = await compressImage(file)
-      const ext = compressed.name.split('.').pop() || 'jpg'
+      const ext = safeFileExt(compressed.name)
       const path = `customers/${customerId}/${Date.now()}-${photoType}.${ext}`
 
       const { error: uploadError } = await api.storage

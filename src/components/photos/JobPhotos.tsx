@@ -1,6 +1,15 @@
 import { useState, useRef, useEffect } from 'react'
 import { usePhotos, useUploadPhoto, useDeletePhoto, getPhotoUrl, PHOTO_TYPES } from '@/hooks/usePhotos'
 import type { PhotoType } from '@/hooks/usePhotos'
+import {
+  photoView,
+  readyUrl,
+  markUnavailable,
+  resolvePhotoUrls,
+  PHOTO_UNAVAILABLE_TEXT,
+  type PhotoUrls,
+  type PhotoView,
+} from '@/lib/photoUrls'
 
 export default function JobPhotos({ jobId }: { jobId: string }) {
   const { data: photos, isLoading } = usePhotos(jobId)
@@ -9,31 +18,28 @@ export default function JobPhotos({ jobId }: { jobId: string }) {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [selectedType, setSelectedType] = useState<PhotoType>('before')
   const [uploading, setUploading] = useState(false)
-  const [photoUrls, setPhotoUrls] = useState<Record<string, string>>({})
+  const [photoUrls, setPhotoUrls] = useState<PhotoUrls>({})
   const [lightbox, setLightbox] = useState<string | null>(null)
 
-  // Load signed URLs for all photos
+  // Load signed URLs for photos not yet resolved; a file that cannot be signed (missing from
+  // storage) is marked unavailable so it shows a placeholder, not a skeleton forever.
   useEffect(() => {
     if (!photos) return
     let cancelled = false
-    const loadUrls = async () => {
-      const urls: Record<string, string> = {}
-      for (const photo of photos) {
-        if (!photoUrls[photo.id]) {
-          try {
-            urls[photo.id] = await getPhotoUrl(photo.storage_path)
-          } catch {
-            // skip failed URLs
-          }
-        }
-      }
+    resolvePhotoUrls(photos, photoUrls, getPhotoUrl).then((urls) => {
       if (!cancelled && Object.keys(urls).length > 0) {
         setPhotoUrls(prev => ({ ...prev, ...urls }))
       }
-    }
-    loadUrls()
+    })
     return () => { cancelled = true }
   }, [photos]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const thumbnailProps = (p: { id: string; storage_path: string }) => ({
+    view: photoView(photoUrls, p.id),
+    onView: () => setLightbox(readyUrl(photoUrls, p.id)),
+    onError: () => setPhotoUrls(prev => markUnavailable(prev, p.id)),
+    onDelete: () => handleDelete(p.id, p.storage_path),
+  })
 
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files
@@ -117,12 +123,7 @@ export default function JobPhotos({ jobId }: { jobId: string }) {
               <p className="text-xs font-medium text-gray-500 mb-1">Before</p>
               <div className="space-y-2">
                 {beforePhotos.map(p => (
-                  <PhotoThumbnail
-                    key={p.id}
-                    url={photoUrls[p.id]}
-                    onView={() => setLightbox(photoUrls[p.id])}
-                    onDelete={() => handleDelete(p.id, p.storage_path)}
-                  />
+                  <PhotoThumbnail key={p.id} {...thumbnailProps(p)} />
                 ))}
                 {beforePhotos.length === 0 && (
                   <div className="aspect-[4/3] bg-gray-100 rounded-lg flex items-center justify-center text-gray-300 text-xs">
@@ -135,12 +136,7 @@ export default function JobPhotos({ jobId }: { jobId: string }) {
               <p className="text-xs font-medium text-gray-500 mb-1">After</p>
               <div className="space-y-2">
                 {afterPhotos.map(p => (
-                  <PhotoThumbnail
-                    key={p.id}
-                    url={photoUrls[p.id]}
-                    onView={() => setLightbox(photoUrls[p.id])}
-                    onDelete={() => handleDelete(p.id, p.storage_path)}
-                  />
+                  <PhotoThumbnail key={p.id} {...thumbnailProps(p)} />
                 ))}
                 {afterPhotos.length === 0 && (
                   <div className="aspect-[4/3] bg-gray-100 rounded-lg flex items-center justify-center text-gray-300 text-xs">
@@ -159,12 +155,7 @@ export default function JobPhotos({ jobId }: { jobId: string }) {
           <p className="text-xs font-medium text-gray-500 mb-1">Progress</p>
           <div className="grid grid-cols-3 gap-2">
             {progressPhotos.map(p => (
-              <PhotoThumbnail
-                key={p.id}
-                url={photoUrls[p.id]}
-                onView={() => setLightbox(photoUrls[p.id])}
-                onDelete={() => handleDelete(p.id, p.storage_path)}
-              />
+              <PhotoThumbnail key={p.id} {...thumbnailProps(p)} />
             ))}
           </div>
         </div>
@@ -194,27 +185,45 @@ export default function JobPhotos({ jobId }: { jobId: string }) {
 }
 
 function PhotoThumbnail({
-  url,
+  view,
   onView,
+  onError,
   onDelete,
 }: {
-  url?: string
+  view: PhotoView
   onView: () => void
+  onError: () => void
   onDelete: () => void
 }) {
-  if (!url) {
+  if (view.state === 'loading') {
     return (
       <div className="aspect-[4/3] bg-gray-100 rounded-lg animate-pulse" />
+    )
+  }
+
+  if (view.state === 'unavailable') {
+    return (
+      <div className="relative aspect-[4/3] bg-gray-100 border border-dashed border-gray-300 rounded-lg flex items-center justify-center p-2">
+        <p className="text-xs text-gray-500 text-center">{PHOTO_UNAVAILABLE_TEXT}</p>
+        <button
+          onClick={onDelete}
+          aria-label="Delete photo"
+          className="absolute top-1 right-1 bg-red-500 text-white rounded-full w-6 h-6 text-xs flex items-center justify-center"
+        >
+          &times;
+        </button>
+      </div>
     )
   }
 
   return (
     <div className="relative group">
       <img
-        src={url}
+        src={view.url}
         alt="Job photo"
         className="aspect-[4/3] w-full object-cover rounded-lg cursor-pointer"
         onClick={onView}
+        onError={onError}
       />
       <button
         onClick={(e) => { e.stopPropagation(); onDelete() }}

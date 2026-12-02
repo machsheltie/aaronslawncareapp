@@ -3,6 +3,7 @@ import { Link, useParams, useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
 import { useCustomer, useDeleteCustomer } from '@/hooks/useCustomers'
 import { useCustomerPhotos, useUploadCustomerPhoto, useUpdatePhotoNotes, useDeleteCustomerPhoto, getPhotoUrl, PHOTO_TYPES } from '@/hooks/usePhotos'
+import { photoView, readyUrl, markUnavailable, resolvePhotoUrls, PHOTO_UNAVAILABLE_TEXT, type PhotoUrls } from '@/lib/photoUrls'
 import type { PhotoType } from '@/hooks/usePhotos'
 import { SERVICE_TYPES, useJobs, getServiceLabels } from '@/hooks/useJobs'
 import { useCustomerServices } from '@/hooks/useCustomerServices'
@@ -439,7 +440,7 @@ function PhotoGallery({ customerId }: { customerId: string }) {
   const uploadPhoto = useUploadCustomerPhoto()
   const updateNotes = useUpdatePhotoNotes()
   const deletePhoto = useDeleteCustomerPhoto()
-  const [urls, setUrls] = useState<Record<string, string>>({})
+  const [urls, setUrls] = useState<PhotoUrls>({})
   const [selectedPhoto, setSelectedPhoto] = useState<string | null>(null)
   const [editingNotes, setEditingNotes] = useState<string | null>(null)
   const [noteText, setNoteText] = useState('')
@@ -448,17 +449,10 @@ function PhotoGallery({ customerId }: { customerId: string }) {
     if (!photos || photos.length === 0) return
     let cancelled = false
 
+    // Re-sign every photo on each refetch; one that cannot be signed (file missing from
+    // storage) is marked unavailable and shows a placeholder.
     async function loadUrls() {
-      const loaded: Record<string, string> = {}
-      await Promise.all(
-        photos!.map(async (p) => {
-          try {
-            loaded[p.id] = await getPhotoUrl(p.storage_path)
-          } catch {
-            // skip failed URLs
-          }
-        })
-      )
+      const loaded = await resolvePhotoUrls(photos!, {}, getPhotoUrl)
       if (!cancelled) setUrls(loaded)
     }
 
@@ -550,15 +544,27 @@ function PhotoGallery({ customerId }: { customerId: string }) {
                 className="aspect-video bg-gray-100 flex items-center justify-center cursor-pointer"
                 onClick={() => setSelectedPhoto(photo.id)}
               >
-                {urls[photo.id] ? (
-                  <img
-                    src={urls[photo.id]}
-                    alt={`${typeLabel(photo.photo_type)} photo`}
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <div className="animate-pulse w-full h-full bg-gray-200" />
-                )}
+                {(() => {
+                  const view = photoView(urls, photo.id)
+                  if (view.state === 'ready') {
+                    return (
+                      <img
+                        src={view.url}
+                        alt={`${typeLabel(photo.photo_type)} photo`}
+                        className="w-full h-full object-cover"
+                        onError={() => setUrls((prev) => markUnavailable(prev, photo.id))}
+                      />
+                    )
+                  }
+                  if (view.state === 'unavailable') {
+                    return (
+                      <div className="w-full h-full border border-dashed border-gray-300 flex items-center justify-center p-4">
+                        <p className="text-sm text-gray-500 text-center">{PHOTO_UNAVAILABLE_TEXT}</p>
+                      </div>
+                    )
+                  }
+                  return <div className="animate-pulse w-full h-full bg-gray-200" />
+                })()}
               </div>
 
               {/* Info */}
@@ -660,13 +666,13 @@ function PhotoGallery({ customerId }: { customerId: string }) {
       )}
 
       {/* Lightbox */}
-      {selectedPhoto && urls[selectedPhoto] && (
+      {selectedPhoto && readyUrl(urls, selectedPhoto) && (
         <div
           className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
           onClick={() => setSelectedPhoto(null)}
         >
           <img
-            src={urls[selectedPhoto]}
+            src={readyUrl(urls, selectedPhoto)!}
             alt="Full size"
             className="max-w-full max-h-full rounded-lg"
             onClick={(e) => e.stopPropagation()}

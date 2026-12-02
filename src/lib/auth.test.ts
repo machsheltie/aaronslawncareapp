@@ -1,6 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { api } from '@/lib/api'
-import { getSession, signIn, signOut, onAuthStateChange, clearCacheOnSignOut } from '@/lib/auth'
+import {
+  getSession,
+  checkSessionWithRetry,
+  ServerUnreachableError,
+  signIn,
+  signOut,
+  onAuthStateChange,
+  clearCacheOnSignOut
+} from '@/lib/auth'
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -64,6 +72,45 @@ describe('auth client', () => {
     expect(await getSession()).toEqual(user)
     fetchMock.mockResolvedValueOnce(jsonResponse(401, { error: { code: 'UNAUTHENTICATED', message: 'no' } }))
     expect(await getSession()).toBeNull()
+  })
+
+  it('getSession: a network failure is unreachable, not signed out', async () => {
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))
+    await expect(getSession()).rejects.toBeInstanceOf(ServerUnreachableError)
+  })
+
+  it('getSession: a 5xx or a non-JSON reply is unreachable, not signed out', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: { code: 'INTERNAL', message: 'x' } }))
+    await expect(getSession()).rejects.toBeInstanceOf(ServerUnreachableError)
+    fetchMock.mockResolvedValueOnce(jsonResponse(503, { error: { code: 'X', message: 'x' } }))
+    await expect(getSession()).rejects.toBeInstanceOf(ServerUnreachableError)
+    fetchMock.mockResolvedValueOnce(new Response('<html>', { status: 200 }))
+    await expect(getSession()).rejects.toBeInstanceOf(ServerUnreachableError)
+  })
+
+  it('checkSessionWithRetry retries an unreachable server after each delay, then reports unreachable', async () => {
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))
+    const sleep = vi.fn().mockResolvedValue(undefined)
+    expect(await checkSessionWithRetry([1000, 2000, 4000], sleep)).toEqual({ status: 'unreachable' })
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    expect(sleep.mock.calls.map((c) => c[0])).toEqual([1000, 2000, 4000])
+  })
+
+  it('checkSessionWithRetry stops at the first real answer (user or 401)', async () => {
+    const user = { id: 'u1', email: 'a@b.com' }
+    const sleep = vi.fn().mockResolvedValue(undefined)
+    fetchMock
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(jsonResponse(502, {}))
+      .mockResolvedValueOnce(jsonResponse(200, { user }))
+    expect(await checkSessionWithRetry([1000, 2000, 4000], sleep)).toEqual({ status: 'ok', user })
+    expect(sleep).toHaveBeenCalledTimes(2)
+
+    fetchMock.mockReset()
+    sleep.mockClear()
+    fetchMock.mockResolvedValueOnce(jsonResponse(401, { error: { code: 'UNAUTHENTICATED', message: 'no' } }))
+    expect(await checkSessionWithRetry([1000, 2000, 4000], sleep)).toEqual({ status: 'ok', user: null })
+    expect(sleep).not.toHaveBeenCalled()
   })
 
   it('a 401 from a data query notifies listeners with null (expired session)', async () => {
