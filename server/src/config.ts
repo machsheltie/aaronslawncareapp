@@ -3,7 +3,11 @@ export type Config = {
   appOrigin: string;
   port: number;
   cookieSecure: boolean;
-  trustedProxyHops: number;
+  // Shared secret for Netlify's signed /api/* proxy (NETLIFY_PROXY_SECRET). Only a request carrying a
+  // valid x-nf-sign made with it may name the client IP (x-nf-client-connection-ip). Null when unset
+  // or shorter than 32 characters: then no header is trusted and every caller is keyed by the socket
+  // address (fail closed).
+  netlifyProxySecret: string | null;
   // Railway bucket (S3 API). Null unless all four S3_* settings are set; storage routes then answer 503.
   storage: { endpoint: string; bucket: string; accessKeyId: string; secretAccessKey: string } | null;
   // HMAC key for invoice photo links (/api/p). Null disables them.
@@ -48,22 +52,20 @@ function loadStorage(env: NodeJS.ProcessEnv): Config['storage'] {
   return { endpoint, bucket, accessKeyId, secretAccessKey };
 }
 
+const MIN_PROXY_SECRET_LENGTH = 32;
+
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const databaseUrl = env.DATABASE_URL;
   const appOrigin = env.APP_ORIGIN;
   if (!databaseUrl) throw new Error('DATABASE_URL is required');
   if (!appOrigin) throw new Error('APP_ORIGIN is required');
-  const hopsRaw = env.TRUSTED_PROXY_HOPS ?? '1';
-  const trustedProxyHops = Number(hopsRaw);
-  if (!/^\d+$/.test(hopsRaw.trim()) || trustedProxyHops < 1) {
-    throw new Error('TRUSTED_PROXY_HOPS must be an integer >= 1');
-  }
+  const proxySecret = env.NETLIFY_PROXY_SECRET;
   return {
     databaseUrl,
     appOrigin: normalizeOrigin(appOrigin),
     port: env.PORT ? Number(env.PORT) : 3000,
     cookieSecure: env.COOKIE_SECURE !== 'false',
-    trustedProxyHops,
+    netlifyProxySecret: proxySecret && proxySecret.length >= MIN_PROXY_SECRET_LENGTH ? proxySecret : null,
     storage: loadStorage(env),
     photoLinkSecret: env.PHOTO_LINK_SECRET || null,
     stripe: env.STRIPE_SECRET_KEY
@@ -80,6 +82,7 @@ export function featureSummary(config: Config): string {
     `stripe=${flag(config.stripe !== null)}`,
     `webhook=${flag(config.stripe?.webhookSecret != null)}`,
     `photoLinks=${flag(config.photoLinkSecret !== null)}`,
+    `proxySignature=${flag(config.netlifyProxySecret !== null)}`,
   ];
   return `features: ${parts.join(' ')}`;
 }

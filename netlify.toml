@@ -10,6 +10,9 @@
   to = "https://api-production-4511959c.up.railway.app/api/:splat"
   status = 200
   force = true
+  # Netlify adds an x-nf-sign JWS made with this env var's value; the API trusts the client IP
+  # header only behind a valid one (see server/README.md, NETLIFY_PROXY_SECRET).
+  signed = "NETLIFY_PROXY_SECRET"
 
 [[redirects]]
   from = "/*"

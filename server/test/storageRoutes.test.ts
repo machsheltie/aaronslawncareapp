@@ -58,7 +58,7 @@ async function setup(opts: { storage?: boolean; secret?: boolean } = {}) {
     appOrigin: ORIGIN,
     port: 0,
     cookieSecure: true,
-    trustedProxyHops: 1,
+    netlifyProxySecret: null,
     storage:
       opts.storage === false
         ? null

@@ -9,10 +9,10 @@ import { createSession, getSessionUser } from '../src/auth/sessions.ts';
 import { registerAuthRoutes } from '../src/auth/routes.ts';
 import { clearSessionCookie, sessionCookie } from '../src/http/cookies.ts';
 import type { Db } from '../src/db.ts';
-import { createTestDb } from './helpers.ts';
+import { PROXY_SECRET, createTestDb, netlifySign } from './helpers.ts';
 
 const ORIGIN = 'https://app.example';
-const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, trustedProxyHops: 1, storage: null, photoLinkSecret: null, stripe: null };
+const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, netlifyProxySecret: PROXY_SECRET, storage: null, photoLinkSecret: null, stripe: null };
 const PASSWORD = 'correct horse battery';
 const EMAIL = 'aaron@example.com';
 
@@ -61,7 +61,13 @@ async function setup() {
 const login = (base: string, email: unknown, password: unknown, ip = '1.1.1.1') =>
   fetch(base + '/api/auth/login', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', origin: ORIGIN, 'x-forwarded-for': ip },
+    // As through the Netlify proxy: signed, so each `ip` gets its own rate-limit bucket.
+    headers: {
+      'content-type': 'application/json',
+      origin: ORIGIN,
+      'x-nf-client-connection-ip': ip,
+      'x-nf-sign': netlifySign(PROXY_SECRET),
+    },
     body: JSON.stringify({ email, password }),
   });
 

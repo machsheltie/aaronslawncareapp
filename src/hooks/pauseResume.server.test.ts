@@ -32,7 +32,7 @@ type TestDb = {
 type JobRow = { id: string; scheduled_date: string; status: string; cancel_reason: string | null; notes: string | null }
 
 const ORIGIN = 'https://app.example'
-const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, trustedProxyHops: 1, storage: null, photoLinkSecret: null, stripe: null }
+const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, netlifyProxySecret: null, storage: null, photoLinkSecret: null, stripe: null }
 
 // 10:00 in Louisville on each day (15:00 UTC in December).
 const at = (date: string) => vi.setSystemTime(new Date(`${date}T15:00:00Z`))

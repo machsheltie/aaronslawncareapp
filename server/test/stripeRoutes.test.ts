@@ -202,7 +202,7 @@ async function setup(
     appOrigin: ORIGIN,
     port: 0,
     cookieSecure: true,
-    trustedProxyHops: 1,
+    netlifyProxySecret: null,
     storage: null,
     photoLinkSecret: opts.photoSecret === false ? null : PHOTO_SECRET,
     stripe:

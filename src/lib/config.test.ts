@@ -14,6 +14,11 @@ describe('netlify.toml', () => {
     expect(block).toMatch(/status = 200/)
     expect(block).toMatch(/force = true/)
   })
+
+  it('signs the /api/* proxy with NETLIFY_PROXY_SECRET, so the API can trust its client IP header', () => {
+    const block = netlify.slice(netlify.indexOf('from = "/api/*"'), netlify.indexOf('from = "/*"'))
+    expect(block).toMatch(/^\s*signed = "NETLIFY_PROXY_SECRET"\s*$/m)
+  })
 })
 
 describe('vite.config.ts', () => {

@@ -5,6 +5,7 @@ import type { Config } from './config.ts';
 import { createRouter, HttpError, type Ctx, type Reply, type Router } from './http/router.ts';
 import { readJson, readRaw } from './http/body.ts';
 import { SESSION_COOKIE_NAME, parseCookies, sessionCookie } from './http/cookies.ts';
+import { verifyNetlifySignature } from './http/netlifySignature.ts';
 
 const BODY_LIMIT = 1_000_000;
 // Longest textual IPv6 address (an IPv4-mapped one).
@@ -54,21 +55,18 @@ export function createApp(deps: {
   }
 
   function clientIp(req: IncomingMessage): string {
-    // Netlify's /api/* proxy puts only its own egress and Railway's edge in X-Forwarded-For;
-    // the visitor's address arrives in x-nf-client-connection-ip. Like X-Forwarded-For, a
-    // direct caller can forge it; the per-email login limit holds either way.
-    // Whatever the source, only an IPv4/IPv6 literal of at most 45 characters is kept (it is stored
-    // per login attempt); anything else falls through to the next source, and finally the socket.
-    const nf = req.headers['x-nf-client-connection-ip'];
-    if (typeof nf === 'string' && isIpLiteral(nf.trim())) return nf.trim();
-    const xff = req.headers['x-forwarded-for'];
-    const entries = (Array.isArray(xff) ? xff.join(',') : (xff ?? ''))
-      .split(',')
-      .map((e) => e.trim())
-      .filter(Boolean);
-    const hops = deps.config.trustedProxyHops;
-    const picked = entries.length >= hops ? entries[entries.length - hops] : entries[0];
-    if (picked && isIpLiteral(picked)) return picked;
+    // Netlify's /api/* proxy is a signed rewrite: it sends the visitor's address in
+    // x-nf-client-connection-ip and an x-nf-sign JWS made with NETLIFY_PROXY_SECRET. Anyone calling
+    // the API directly can send any header they like (X-Forwarded-For, X-Real-IP and the Netlify
+    // one included), so the Netlify header is trusted only behind a valid, unexpired signature.
+    // Every other request is keyed by the socket address: behind Railway's edge that is the edge's
+    // own address, so all unsigned callers share one rate-limit bucket however they rotate headers.
+    // Only an IPv4/IPv6 literal of at most 45 characters is kept (it is stored per login attempt).
+    const sign = req.headers['x-nf-sign'];
+    if (verifyNetlifySignature(typeof sign === 'string' ? sign : undefined, deps.config.netlifyProxySecret, Date.now())) {
+      const nf = req.headers['x-nf-client-connection-ip'];
+      if (typeof nf === 'string' && isIpLiteral(nf.trim())) return nf.trim();
+    }
     const socketIp = req.socket.remoteAddress ?? '';
     return isIpLiteral(socketIp) ? socketIp : '';
   }

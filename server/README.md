@@ -21,6 +21,18 @@ Random secret of at least 32 characters (for example `openssl rand -base64 48`),
 - **Fails closed.** If the variable is missing or shorter than 32 characters, no cookie is issued, none is honored, and the normal limits apply to everyone. The boot log says `trusted devices: on` or `off`.
 - Rotating the secret ends every device's trusted status; the next successful login re-issues it.
 
+### `NETLIFY_PROXY_SECRET` (which client IP the per-IP limit uses)
+
+Random secret of at least 32 characters (for example `openssl rand -base64 48`). Set the same value in two places: the API service's environment, and the app's Netlify site environment variables with the **Runtime** scope (Netlify reads it there for signed proxy rewrites). Never commit or print it.
+
+- `netlify.toml` marks the `/api/*` rewrite `signed = "NETLIFY_PROXY_SECRET"`. Netlify then adds an `x-nf-sign` header to every proxied request: a JWS signed HS256 with the secret, with `iss: "netlify"` and an `exp` expiry.
+- The API uses the visitor address Netlify sends in `x-nf-client-connection-ip` only when `x-nf-sign` is valid: HS256, made with this secret, `iss` is `netlify`, and `exp` has not passed.
+- Every other request uses the TCP socket address. `X-Forwarded-For`, `X-Real-IP` and an unsigned `x-nf-client-connection-ip` are ignored, because anyone calling the API directly can set them to anything. Behind Railway's edge the socket address is the edge's own, so all unsigned callers share one per-IP bucket: 20 failed attempts in 15 minutes between them, however they rotate headers, and the 21st is refused before any password hashing.
+- **Fails closed.** If the variable is missing or shorter than 32 characters, no request is trusted: every login is keyed by the socket address. Logins still work, but all of them share that one bucket until the secret is set. The boot log's `features:` line says `proxySignature=on` or `off`.
+- Set the variable on both sides before deploying. Netlify needs a new deploy to start signing. While only one side has it, requests are unsigned or unverifiable and share the one bucket, which is safe but coarse.
+- To rotate the secret, change it on both sides and redeploy the site. Until both agree, logins share the one bucket.
+- `TRUSTED_PROXY_HOPS` is no longer read; a leftover value is ignored.
+
 ### Other limits
 
 - Emails over 254 characters (and passwords over 1024) get a 400 before anything is stored or hashed.

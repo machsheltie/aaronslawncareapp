@@ -1,18 +1,19 @@
-import { test, after } from 'node:test';
+import { test, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import bcrypt from 'bcryptjs';
 import { createApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth/passwords.ts';
 import { getSessionUser } from '../src/auth/sessions.ts';
 import { registerAuthRoutes } from '../src/auth/routes.ts';
 import { signTrustedDevice, verifyTrustedDevice, loadTrustedDeviceSecret } from '../src/auth/trustedDevice.ts';
 import { unlockLogin } from '../src/auth/unlockLogin.ts';
-import { createTestDb } from './helpers.ts';
+import { PROXY_SECRET, createTestDb, netlifySign } from './helpers.ts';
 
 const ORIGIN = 'https://app.example';
 const SECRET = 'test-trusted-device-secret-0123456789abcdef';
-const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, trustedProxyHops: 1, storage: null, photoLinkSecret: null, stripe: null };
+const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, netlifyProxySecret: PROXY_SECRET, storage: null, photoLinkSecret: null, stripe: null };
 const PASSWORD = 'correct horse battery';
 const EMAIL = 'aaron@example.com';
 const DAY = 86_400_000;
@@ -56,13 +57,16 @@ async function setup(opts: { secret?: string | null } = {}) {
   return { db, base, clock, userId: rows[0].id, otherId: other.rows[0].id };
 }
 
+// A login as it arrives through the Netlify proxy: signed, with the visitor's address in
+// x-nf-client-connection-ip, so each `ip` gets its own rate-limit bucket.
 const login = (base: string, email: unknown, password: unknown, ip = '1.1.1.1', cookie?: string) =>
   fetch(base + '/api/auth/login', {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
       origin: ORIGIN,
-      'x-forwarded-for': ip,
+      'x-nf-client-connection-ip': ip,
+      'x-nf-sign': netlifySign(PROXY_SECRET),
       ...(cookie ? { cookie } : {}),
     },
     body: JSON.stringify({ email, password }),
@@ -231,12 +235,13 @@ test('unlockLogin rejects an empty email', async () => {
   await assert.rejects(() => unlockLogin(db, '  '), /Email is required/);
 });
 
-test('a 15,000-character forged client-IP header stores at most 45 characters (falls back to the socket address)', async () => {
+test('a 15,000-character client-IP header stores at most 45 characters (falls back to the socket address)', async () => {
   const { base, db } = await setup();
+  // Signed, so the Netlify header is in play and only its length and form decide.
   const post = (headers: Record<string, string>) =>
     fetch(base + '/api/auth/login', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: ORIGIN, ...headers },
+      headers: { 'content-type': 'application/json', origin: ORIGIN, 'x-nf-sign': netlifySign(PROXY_SECRET), ...headers },
       body: JSON.stringify({ email: EMAIL, password: 'bad' }),
     });
   const junk = 'x'.repeat(15_000);
@@ -259,4 +264,49 @@ test('unlockLogin reports the delete\'s own row count', async () => {
   assert.equal(res.deleted, 3); // the successful row is not touched
   const { rows } = await db.query<{ n: string }>('select count(*)::text as n from login_attempts');
   assert.equal(rows[0].n, '1');
+});
+
+// The per-IP limit in src/auth/rateLimit.ts (MAX_PER_IP).
+const IP_THRESHOLD = 20;
+
+// A direct call to the API, bypassing Netlify: every client-IP header is the caller's to choose.
+const forgedLogin = (base: string, i: number, sign?: string) =>
+  fetch(base + '/api/auth/login', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      origin: ORIGIN,
+      'x-forwarded-for': `66.${i}.1.1, 66.${i}.2.2`,
+      'x-real-ip': `77.${i}.1.1`,
+      'x-nf-client-connection-ip': `88.${i}.1.1`,
+      ...(sign === undefined ? {} : { 'x-nf-sign': sign }),
+    },
+    // A new email every time, so the per-email limit never applies and only the per-IP one can.
+    body: JSON.stringify({ email: `stranger${i}@example.com`, password: 'bad' }),
+  });
+
+test('25 logins with forged IP headers and no valid signature share one bucket and are refused before bcrypt after the threshold', async () => {
+  const { base, db } = await setup();
+  const expired = netlifySign(PROXY_SECRET, { exp: Math.floor(Date.now() / 1000) - 60 });
+  const wrongKey = netlifySign('another-secret-another-secret-another-1');
+  const signs = [undefined, 'garbage', wrongKey, expired];
+  const compare = mock.method(bcrypt, 'compare');
+  const statuses: number[] = [];
+  try {
+    for (let i = 0; i < 25; i++) statuses.push((await forgedLogin(base, i, signs[i % signs.length])).status);
+  } finally {
+    compare.mock.restore();
+  }
+  assert.deepEqual(statuses, [...Array(IP_THRESHOLD).fill(401), ...Array(25 - IP_THRESHOLD).fill(429)]);
+  assert.ok(compare.mock.callCount() <= IP_THRESHOLD, `bcrypt ran ${compare.mock.callCount()} times`);
+  const { rows } = await db.query<{ ip: string }>('select distinct ip from login_attempts');
+  assert.equal(rows.length, 1, rows.map((r) => r.ip).join(','));
+  assert.match(rows[0].ip, /^(::ffff:)?127\.0\.0\.1$/);
+});
+
+test('the same 25 logins correctly signed by Netlify each get their own IP bucket', async () => {
+  const { base, db } = await setup();
+  for (let i = 0; i < 25; i++) assert.equal((await forgedLogin(base, i, netlifySign(PROXY_SECRET))).status, 401);
+  const { rows } = await db.query<{ n: string }>('select count(distinct ip)::text as n from login_attempts');
+  assert.equal(rows[0].n, '25');
 });

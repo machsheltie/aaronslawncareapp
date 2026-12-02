@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
 import { PG_TYPE_PARSERS, type Db } from '../src/db.ts';
 import { runMigrations } from '../src/migrate.ts';
@@ -31,4 +32,28 @@ export async function createTestDb(opts: { business?: boolean } = {}): Promise<D
     Boolean(opts.business) || !BUSINESS_MIGRATIONS.has(f),
   );
   return { ...db, close: () => pg.close() };
+}
+
+// The secret tests configure as NETLIFY_PROXY_SECRET (at least 32 characters).
+export const PROXY_SECRET = 'test-netlify-proxy-secret-0123456789abcdef';
+
+// An x-nf-sign value built the way Netlify's signed proxy redirects send it: a compact JWS,
+// HMAC-SHA256 over base64url(header).base64url(payload), with Netlify's documented claims.
+// Written here independently of src/, so the tests hold the server to the format, not to itself.
+export function netlifySign(
+  secret: string,
+  claims: Record<string, unknown> = {},
+  header: Record<string, unknown> = { alg: 'HS256', typ: 'JWT' },
+): string {
+  const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const payload = {
+    deploy_context: 'production',
+    exp: Math.floor(Date.now() / 1000) + 300,
+    iss: 'netlify',
+    netlify_id: '00000000-0000-4000-8000-000000000000',
+    site_url: 'https://site.example',
+    ...claims,
+  };
+  const input = `${b64(header)}.${b64(payload)}`;
+  return `${input}.${createHmac('sha256', secret).update(input).digest('base64url')}`;
 }

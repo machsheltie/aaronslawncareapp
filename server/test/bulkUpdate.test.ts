@@ -17,7 +17,7 @@ type TestDb = Awaited<ReturnType<typeof createTestDb>>;
 type Res = { status: number; json: { data?: any; error?: { code: string; message: string } } };
 
 const ORIGIN = 'https://app.example';
-const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, trustedProxyHops: 1, storage: null, photoLinkSecret: null, stripe: null };
+const config = { databaseUrl: 'x', appOrigin: ORIGIN, port: 0, cookieSecure: true, netlifyProxySecret: null, storage: null, photoLinkSecret: null, stripe: null };
 
 const servers: http.Server[] = [];
 const dbs: TestDb[] = [];
