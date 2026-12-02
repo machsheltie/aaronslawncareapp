@@ -10,6 +10,7 @@ vi.mock('@/hooks/useInvoices', () => ({
   useCreateInvoice: () => ({ mutateAsync: createInvoice }),
   useCreateStripeInvoice: () => ({ mutateAsync: createStripeInvoice }),
   useUpdateInvoiceStatus: () => ({ mutateAsync: vi.fn() }),
+  useRecordPayment: () => ({ mutateAsync: vi.fn() }),
 }))
 vi.mock('@/hooks/usePhotos', () => ({
   useUploadPhoto: () => ({ mutateAsync: vi.fn() }),
