@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import type { MutationNetworkOptions } from '@/lib/queryClient'
 import type { Database } from '@/types/supabase'
 import { startOfLouisvilleDay, todayInLouisville } from '@/lib/dates'
 
@@ -62,10 +63,11 @@ export function useCreateReminder() {
   })
 }
 
-export function useCompleteReminder() {
+export function useCompleteReminder(options?: MutationNetworkOptions) {
   const queryClient = useQueryClient()
 
   return useMutation({
+    ...options,
     mutationFn: async (id: string) => {
       const { error } = await api
         .from('follow_up_reminders')

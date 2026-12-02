@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import type { MutationNetworkOptions } from '@/lib/queryClient'
 import { todayInLouisville } from '@/lib/dates'
 import { generateJobsForSchedule as generate, type GeneratorStore } from '@/lib/generateJobs'
 import type { Database } from '@/types/supabase'
@@ -115,10 +116,11 @@ export function usePauseSchedule() {
   })
 }
 
-export function useSkipWeek() {
+export function useSkipWeek(options?: MutationNetworkOptions) {
   const queryClient = useQueryClient()
 
   return useMutation({
+    ...options,
     mutationFn: async ({ scheduleId, skipDate, reason }: { scheduleId: string; skipDate: string; reason?: string }) => {
       // Add skip record. A 23505 unique violation means this date was already skipped
       // (a retry), which is the state we want, so carry on and make sure the job is cancelled.
@@ -232,10 +234,11 @@ async function generateOrDefer(schedule: RecurringSchedule) {
 }
 
 // Call this on app load to keep schedules populated
-export function useGenerateUpcomingJobs() {
+export function useGenerateUpcomingJobs(options?: MutationNetworkOptions) {
   const queryClient = useQueryClient()
 
   return useMutation({
+    ...options,
     mutationFn: async () => {
       const { data: schedules, error } = await api
         .from('recurring_schedules')

@@ -56,8 +56,10 @@ export function AppLayout() {
     <div className="min-h-screen bg-gray-50">
       {/* Offline Banner */}
       {!isOnline && (
-        <div className="bg-orange-500 text-white py-2 text-center text-sm font-medium">
-          You're offline. {pendingCount > 0 ? `${pendingCount} change${pendingCount > 1 ? 's' : ''} pending sync.` : 'Changes will sync when connection is restored.'}
+        <div role="status" className="bg-orange-500 text-white py-2 text-center text-sm font-medium">
+          {pendingCount > 0
+            ? `You're offline. ${pendingCount} change${pendingCount > 1 ? 's' : ''} pending sync.`
+            : "You're offline. Changes can't be saved until you're back online."}
         </div>
       )}
 

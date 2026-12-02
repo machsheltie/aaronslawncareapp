@@ -8,14 +8,16 @@ import type { InvoiceWithCustomer } from '@/hooks/useInvoices'
 import { useQueryClient } from '@tanstack/react-query'
 import { addDays, formatDate, todayInLouisville } from '@/lib/dates'
 import { getJobAddress, getJobDisplayName, getJobPhone } from '@/lib/prospect'
+import { ActionError, useActionError } from '@/components/common/ActionError'
+import { FIELD_MUTATION } from '@/lib/queryClient'
 
 export default function JobDetail() {
   const { id } = useParams()
   const navigate = useNavigate()
   const { data: job, isLoading, isFetching, error, refetch } = useJob(id)
-  const updateJob = useUpdateJob()
-  const deleteJob = useDeleteJob()
-  const rescheduleJob = useRescheduleJob()
+  const updateJob = useUpdateJob(FIELD_MUTATION)
+  const deleteJob = useDeleteJob(FIELD_MUTATION)
+  const rescheduleJob = useRescheduleJob(FIELD_MUTATION)
   const [editingNotes, setEditingNotes] = useState(false)
   const [noteText, setNoteText] = useState('')
   const [showReschedule, setShowReschedule] = useState(false)
@@ -23,13 +25,18 @@ export default function JobDetail() {
   const [paymentModalOpen, setPaymentModalOpen] = useState(false)
   const [cardPaymentInvoice, setCardPaymentInvoice] = useState<InvoiceWithCustomer | null>(null)
   const queryClient = useQueryClient()
+  const actionError = useActionError()
 
   const handleStatusChange = (newStatus: string) => {
     if (!job) return
     const updates: Record<string, unknown> = { id: job.id, status: newStatus }
     if (newStatus === 'in_progress') updates.actual_start_time = new Date().toISOString()
     if (newStatus === 'completed') updates.actual_end_time = new Date().toISOString()
-    updateJob.mutate(updates as Parameters<typeof updateJob.mutate>[0])
+    const verb = newStatus === 'in_progress' ? 'start' : newStatus === 'completed' ? 'complete' : 'cancel'
+    actionError.clear()
+    updateJob.mutate(updates as Parameters<typeof updateJob.mutate>[0], {
+      onError: (err) => actionError.report('job', `Couldn't ${verb} this job`, err),
+    })
   }
 
   const handleCancelJob = () => {
@@ -39,7 +46,11 @@ export default function JobDetail() {
 
   const handleDelete = () => {
     if (job && confirm('Delete this job?')) {
-      deleteJob.mutate(job.id, { onSuccess: () => navigate('/jobs') })
+      actionError.clear()
+      deleteJob.mutate(job.id, {
+        onSuccess: () => navigate('/jobs'),
+        onError: (err) => actionError.report('job', "Couldn't delete this job", err),
+      })
     }
   }
 
@@ -149,13 +160,16 @@ export default function JobDetail() {
         </div>
       </div>
 
+      <ActionError reported={actionError.reported} forKey="job" onDismiss={actionError.clear} />
+
       {/* Status Actions */}
       {(job.status === 'scheduled' || job.status === 'in_progress') && (
         <div className="bg-white rounded-lg shadow-sm border border-gray-100 p-4 mb-4 flex gap-3">
           {job.status === 'scheduled' && (
             <button
               onClick={() => handleStatusChange('in_progress')}
-              className="flex-1 bg-yellow-100 text-yellow-800 py-2 rounded-md font-medium hover:bg-yellow-200 transition-colors"
+              disabled={updateJob.isPending}
+              className="flex-1 bg-yellow-100 text-yellow-800 py-2 rounded-md font-medium hover:bg-yellow-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Start Job
             </button>
@@ -163,14 +177,16 @@ export default function JobDetail() {
           {job.status === 'in_progress' && (
             <button
               onClick={() => (job.customer_id ? setPaymentModalOpen(true) : handleStatusChange('completed'))}
-              className="flex-1 bg-green-100 text-green-800 py-2 rounded-md font-medium hover:bg-green-200 transition-colors"
+              disabled={updateJob.isPending}
+              className="flex-1 bg-green-100 text-green-800 py-2 rounded-md font-medium hover:bg-green-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Complete Job
             </button>
           )}
           <button
             onClick={handleCancelJob}
-            className="px-4 py-2 border border-gray-300 text-gray-600 rounded-md text-sm hover:bg-gray-50 transition-colors"
+            disabled={updateJob.isPending}
+            className="px-4 py-2 border border-gray-300 text-gray-600 rounded-md text-sm hover:bg-gray-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Cancel job
           </button>
@@ -201,9 +217,13 @@ export default function JobDetail() {
             <button
               onClick={() => {
                 if (!rescheduleDate) return
+                actionError.clear()
                 rescheduleJob.mutate(
                   { jobId: job.id, newDate: rescheduleDate },
-                  { onSuccess: () => setShowReschedule(false) }
+                  {
+                    onSuccess: () => setShowReschedule(false),
+                    onError: (err) => actionError.report('reschedule', "Couldn't move this job", err),
+                  }
                 )
               }}
               disabled={rescheduleJob.isPending}
@@ -218,6 +238,7 @@ export default function JobDetail() {
               Cancel
             </button>
           </div>
+          <ActionError reported={actionError.reported} forKey="reschedule" onDismiss={actionError.clear} />
         </div>
       )}
 
@@ -271,14 +292,20 @@ export default function JobDetail() {
               <div className="flex gap-2 mt-2">
                 <button
                   onClick={() => {
+                    // The editor stays open, with the typed text, until the save is confirmed.
+                    actionError.clear()
                     updateJob.mutate(
                       { id: job.id, notes: noteText || null },
-                      { onSuccess: () => setEditingNotes(false) }
+                      {
+                        onSuccess: () => setEditingNotes(false),
+                        onError: (err) => actionError.report('note', "Couldn't save the note", err),
+                      }
                     )
                   }}
-                  className="px-3 py-1.5 bg-brand-green text-white text-sm rounded-md font-medium hover:bg-brand-accent transition-colors"
+                  disabled={updateJob.isPending}
+                  className="px-3 py-1.5 bg-brand-green text-white text-sm rounded-md font-medium hover:bg-brand-accent transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  Save
+                  {updateJob.isPending ? 'Saving...' : 'Save'}
                 </button>
                 <button
                   onClick={() => setEditingNotes(false)}
@@ -296,6 +323,7 @@ export default function JobDetail() {
               {job.notes ? 'Edit note' : '+ Add note'}
             </button>
           )}
+          <ActionError reported={actionError.reported} forKey="note" onDismiss={actionError.clear} />
         </Section>
 
         <JobPhotos jobId={job.id} />

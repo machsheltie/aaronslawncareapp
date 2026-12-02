@@ -1,10 +1,14 @@
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Route, Routes } from 'react-router-dom'
 import type { JobWithCustomer } from '@/hooks/useJobs'
 
 const updateMutate = vi.fn()
+const deleteMutate = vi.fn()
+const rescheduleMutate = vi.fn()
+let updatePending = false
+const hookOptions: Record<string, unknown> = {}
 let job: JobWithCustomer | undefined
 let jobError: unknown = null
 const refetchJob = vi.fn()
@@ -12,9 +16,9 @@ const refetchJob = vi.fn()
 vi.mock('@/hooks/useJobs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useJobs')>()),
   useJob: () => ({ data: job, isLoading: false, error: jobError, isError: jobError != null, isFetching: false, refetch: refetchJob }),
-  useUpdateJob: () => ({ mutate: updateMutate }),
-  useDeleteJob: () => ({ mutate: vi.fn() }),
-  useRescheduleJob: () => ({ mutate: vi.fn(), isPending: false }),
+  useUpdateJob: (o?: unknown) => (hookOptions.update = o, { mutate: updateMutate, isPending: updatePending }),
+  useDeleteJob: (o?: unknown) => (hookOptions.delete = o, { mutate: deleteMutate, isPending: false }),
+  useRescheduleJob: (o?: unknown) => (hookOptions.reschedule = o, { mutate: rescheduleMutate, isPending: false }),
 }))
 vi.mock('@/components/photos/JobPhotos', () => ({ default: () => null }))
 vi.mock('@/components/payments/PaymentForm', () => ({ default: () => null }))
@@ -22,6 +26,7 @@ vi.mock('@/components/payments/PaymentForm', () => ({ default: () => null }))
 import JobDetail from './JobDetail'
 import { renderWithProviders } from '@/test/render'
 import { ApiError } from '@/lib/api'
+import { FIELD_MUTATION } from '@/lib/queryClient'
 
 function prospectVisit(status: string): JobWithCustomer {
   return {
@@ -61,7 +66,7 @@ describe('JobDetail for a quote visit with no customer', () => {
 
     await user.click(screen.getByRole('button', { name: 'Complete Job' }))
     expect(screen.queryByText(/How is/)).not.toBeInTheDocument()
-    expect(updateMutate).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1', status: 'completed' }))
+    expect(updateMutate).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1', status: 'completed' }), expect.anything())
   })
 
   it('does not offer to create an invoice once completed', () => {
@@ -148,6 +153,115 @@ describe('JobDetail Cancel job', () => {
 
     await user.click(screen.getByRole('button', { name: 'Cancel job' }))
     expect(updateMutate).toHaveBeenCalledTimes(1)
-    expect(updateMutate).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1', status: 'cancelled' }))
+    expect(updateMutate).toHaveBeenCalledWith(expect.objectContaining({ id: 'job-1', status: 'cancelled' }), expect.anything())
+  })
+})
+
+const noSignal = () => new TypeError('Failed to fetch')
+
+describe('JobDetail actions that fail (alc-9ii)', () => {
+  beforeEach(() => {
+    jobError = null
+    updatePending = false
+    job = { ...prospectVisit('scheduled'), notes: null } as JobWithCustomer
+  })
+
+  async function typeNote(user: ReturnType<typeof userEvent.setup>, text: string) {
+    await user.click(screen.getByRole('button', { name: '+ Add note' }))
+    await user.type(screen.getByPlaceholderText('Add a note...'), text)
+  }
+
+  it('a note Save that fails keeps the editor open with the typed text and shows an alert', async () => {
+    updateMutate.mockImplementation((_vars, opts) => opts?.onError?.(noSignal()))
+    const user = userEvent.setup()
+    renderDetail()
+    await typeNote(user, 'Gate code 4471')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(screen.getByPlaceholderText('Add a note...')).toHaveValue('Gate code 4471')
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the note")
+    expect(screen.getByRole('alert')).toHaveTextContent('No signal')
+  })
+
+  it('a note Save that goes through closes the editor', async () => {
+    updateMutate.mockImplementation((_vars, opts) => opts?.onSuccess?.())
+    const user = userEvent.setup()
+    renderDetail()
+    await typeNote(user, 'Gate code 4471')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(screen.queryByPlaceholderText('Add a note...')).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('the note Save button is disabled and says Saving while the update is pending', async () => {
+    updatePending = true
+    const user = userEvent.setup()
+    renderDetail()
+    await typeNote(user, 'Gate code 4471')
+    expect(screen.getByRole('button', { name: 'Saving...' })).toBeDisabled()
+  })
+
+  it('Start Job that fails shows an alert and the button stays', async () => {
+    updateMutate.mockImplementation((_vars, opts) => opts?.onError?.(noSignal()))
+    const user = userEvent.setup()
+    renderDetail()
+    await user.click(screen.getByRole('button', { name: 'Start Job' }))
+
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't start this job")
+    expect(screen.getByRole('button', { name: 'Start Job' })).toBeInTheDocument()
+  })
+
+  it('Start Job is disabled while the update is pending', () => {
+    updatePending = true
+    renderDetail()
+    expect(screen.getByRole('button', { name: 'Start Job' })).toBeDisabled()
+  })
+
+  it('Complete Job (no customer) that fails shows an alert', async () => {
+    job = prospectVisit('in_progress')
+    updateMutate.mockImplementation((_vars, opts) => opts?.onError?.(noSignal()))
+    const user = userEvent.setup()
+    renderDetail()
+    await user.click(screen.getByRole('button', { name: 'Complete Job' }))
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't complete this job")
+  })
+
+  it('Cancel job that fails shows an alert and the job stays open for action', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    updateMutate.mockImplementation((_vars, opts) => opts?.onError?.(noSignal()))
+    const user = userEvent.setup()
+    renderDetail()
+    await user.click(screen.getByRole('button', { name: 'Cancel job' }))
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't cancel this job")
+    expect(screen.getByRole('button', { name: 'Start Job' })).toBeInTheDocument()
+  })
+
+  it('Delete that fails shows an alert and stays on the page', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    deleteMutate.mockImplementation((_id, opts) => opts?.onError?.(noSignal()))
+    const user = userEvent.setup()
+    renderDetail()
+    await user.click(screen.getByRole('button', { name: 'Delete' }))
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't delete this job")
+  })
+
+  it('Reschedule that fails shows an alert inside the panel', async () => {
+    rescheduleMutate.mockImplementation((_vars, opts) => opts?.onError?.(noSignal()))
+    const user = userEvent.setup()
+    renderDetail()
+    await user.click(screen.getByRole('button', { name: 'Reschedule' }))
+    await user.click(screen.getByRole('button', { name: 'Move to This Date' }))
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't move this job")
+    expect(screen.getByRole('button', { name: 'Move to This Date' })).toBeInTheDocument()
+  })
+})
+
+describe('JobDetail mutations fail fast without signal (alc-9ii)', () => {
+  it('every field mutation opts in to FIELD_MUTATION, so none is parked as paused', () => {
+    jobError = null
+    job = prospectVisit('scheduled')
+    renderDetail()
+    expect(hookOptions).toEqual({ update: FIELD_MUTATION, delete: FIELD_MUTATION, reschedule: FIELD_MUTATION })
   })
 })

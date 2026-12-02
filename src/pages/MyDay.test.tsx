@@ -7,6 +7,12 @@ const openInMapsApp = vi.fn()
 const updateJob = vi.fn()
 const skipMutate = vi.fn()
 const rainMutate = vi.fn()
+const generateMutate = vi.fn()
+const rescheduleMutate = vi.fn()
+const completeReminderMutate = vi.fn()
+let updatePending = false
+const hookOptions: Record<string, unknown> = {}
+let reminders: { id: string; reminder_date: string; note: string; is_completed: boolean; customers: { name: string } | null; prospect_name: string | null }[] = []
 let jobs: JobWithCustomer[] | undefined = []
 let jobsError = false
 let jobsPaused = false
@@ -15,9 +21,9 @@ const refetchJobs = vi.fn()
 vi.mock('@/hooks/useJobs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useJobs')>()),
   useJobs: () => ({ data: jobs, isLoading: false, isError: jobsError, isSuccess: !jobsError && !jobsPaused, isFetching: false, refetch: refetchJobs }),
-  useUpdateJob: () => ({ mutate: updateJob, isPending: false }),
+  useUpdateJob: (o?: unknown) => (hookOptions.updateJob = o, { mutate: updateJob, isPending: updatePending }),
   useCreateJob: () => ({ mutateAsync: vi.fn() }),
-  useRescheduleJob: () => ({ mutate: vi.fn(), isPending: false }),
+  useRescheduleJob: (o?: unknown) => (hookOptions.reschedule = o, { mutate: rescheduleMutate, isPending: false }),
   useRainDay: () => ({ mutate: rainMutate, isPending: false }),
 }))
 vi.mock('@/hooks/useCustomers', () => ({
@@ -25,13 +31,13 @@ vi.mock('@/hooks/useCustomers', () => ({
   useCustomers: () => ({ data: [] }),
 }))
 vi.mock('@/hooks/useReminders', () => ({
-  useTodayReminders: () => ({ data: [] }),
-  useCompleteReminder: () => ({ mutate: vi.fn() }),
+  useTodayReminders: () => ({ data: reminders }),
+  useCompleteReminder: (o?: unknown) => (hookOptions.reminder = o, { mutate: completeReminderMutate }),
   useCreateReminder: () => ({ mutateAsync: vi.fn() }),
 }))
 vi.mock('@/hooks/useRecurringSchedules', () => ({
-  useGenerateUpcomingJobs: () => ({ mutate: vi.fn() }),
-  useSkipWeek: () => ({ mutate: skipMutate, isPending: false }),
+  useGenerateUpcomingJobs: (o?: unknown) => (hookOptions.generate = o, { mutate: generateMutate }),
+  useSkipWeek: (o?: unknown) => (hookOptions.skip = o, { mutate: skipMutate, isPending: false }),
 }))
 vi.mock('@/components/payments/PaymentMethodModal', () => ({
   // Stand-in for the real modal (its Stripe/invoice hooks are not under test here).
@@ -48,6 +54,7 @@ vi.mock('@/lib/routeOptimizer', () => ({
 import MyDay from './MyDay'
 import { renderWithProviders } from '@/test/render'
 import { setBusy, isBusy } from '@/lib/swUpdate'
+import { FIELD_MUTATION } from '@/lib/queryClient'
 
 function quoteVisit(status: 'scheduled' | 'in_progress'): JobWithCustomer {
   return {
@@ -304,5 +311,116 @@ describe('MyDay Rain Day outcome', () => {
     expect(screen.getByRole('status')).toHaveTextContent('8 jobs moved')
     expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
     expect(alertSpy).not.toHaveBeenCalled()
+  })
+})
+
+const noSignal = () => new TypeError('Failed to fetch')
+
+describe('MyDay field actions that fail (alc-9ii)', () => {
+  beforeEach(() => {
+    jobsError = false
+    jobsPaused = false
+    updatePending = false
+    reminders = []
+    openInMapsApp.mockClear()
+    refetchJobs.mockClear()
+  })
+
+  it("Start that fails shows a \"Couldn't start\" alert, keeps the Start button and never opens Maps", async () => {
+    jobs = [quoteVisit('scheduled')]
+    updateJob.mockImplementation((_vars, opts) => opts?.onError?.(noSignal()))
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: /Start/ }))
+
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't start Pat Lee")
+    expect(screen.getByRole('alert')).toHaveTextContent('No signal')
+    expect(screen.getByRole('button', { name: /Start/ })).toBeInTheDocument()
+    expect(openInMapsApp).not.toHaveBeenCalled()
+  })
+
+  it('a second Start attempt clears the old alert once it goes through', async () => {
+    jobs = [quoteVisit('scheduled')]
+    updateJob.mockImplementationOnce((_vars, opts) => opts?.onError?.(noSignal()))
+    updateJob.mockImplementationOnce((_vars, opts) => opts?.onSuccess?.())
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: /Start/ }))
+    expect(screen.getByRole('alert')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Start/ }))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(openInMapsApp).toHaveBeenCalledTimes(1)
+  })
+
+  it('the Start button is disabled while an update is pending, so a double tap cannot send twice', () => {
+    jobs = [quoteVisit('scheduled')]
+    updatePending = true
+    renderWithProviders(<MyDay />)
+    expect(screen.getByRole('button', { name: /Start/ })).toBeDisabled()
+  })
+
+  it('quote-visit Done that fails shows an alert and the visit stays in progress', async () => {
+    jobs = [quoteVisit('in_progress')]
+    updateJob.mockImplementation((_vars, opts) => opts?.onError?.(noSignal()))
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: 'Done' }))
+
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't mark the quote visit for Pat Lee done")
+    expect(screen.getByRole('button', { name: 'Done' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Won/ })).toBeInTheDocument()
+    expect(screen.getByText('Pat Lee')).toBeInTheDocument()
+    expect(refetchJobs).not.toHaveBeenCalled()
+  })
+
+  it('quote-visit Done is disabled while an update is pending', () => {
+    jobs = [quoteVisit('in_progress')]
+    updatePending = true
+    renderWithProviders(<MyDay />)
+    expect(screen.getByRole('button', { name: 'Done' })).toBeDisabled()
+  })
+
+  it('Move that fails shows an alert inside the open reschedule panel', async () => {
+    jobs = [{ ...quoteVisit('scheduled'), job_type: 'regular', notes: null }]
+    rescheduleMutate.mockImplementation((_vars, opts) => opts?.onError?.(noSignal()))
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: 'Move' }))
+    await user.click(screen.getByRole('button', { name: 'Move to This Date' }))
+
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't move")
+    expect(screen.getByRole('button', { name: 'Move to This Date' })).toBeInTheDocument()
+  })
+
+  it('checking off a follow-up that fails shows an alert naming the follow-up', async () => {
+    jobs = []
+    reminders = [{ id: 'r1', reminder_date: '2099-01-01', note: 'Call about gate', is_completed: false, customers: null, prospect_name: 'Sam Roe' }]
+    completeReminderMutate.mockImplementation((_id, opts) => opts?.onError?.(noSignal()))
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: /Mark follow-up for Sam Roe done/ }))
+
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't mark the follow-up for Sam Roe done")
+  })
+
+  it("auto-adding recurring visits that fails tells Aaron today's list may be missing some", () => {
+    jobs = [quoteVisit('scheduled')]
+    generateMutate.mockImplementation((_vars, opts) => opts?.onError?.(noSignal()))
+    renderWithProviders(<MyDay />)
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't check for recurring visits")
+  })
+})
+
+describe('MyDay mutations fail fast without signal (alc-9ii)', () => {
+  it('every field mutation opts in to FIELD_MUTATION, so none is parked as paused', () => {
+    jobs = []
+    renderWithProviders(<MyDay />)
+    expect(hookOptions).toEqual({
+      updateJob: FIELD_MUTATION,
+      reschedule: FIELD_MUTATION,
+      reminder: FIELD_MUTATION,
+      generate: FIELD_MUTATION,
+      skip: FIELD_MUTATION,
+    })
   })
 })

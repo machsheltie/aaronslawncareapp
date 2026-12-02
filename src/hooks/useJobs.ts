@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import type { MutationNetworkOptions } from '@/lib/queryClient'
 import { moveJobsToDate } from '@/lib/rainDay'
 import type { Database } from '@/types/supabase'
 
@@ -94,10 +95,11 @@ export function useCreateJob() {
   })
 }
 
-export function useUpdateJob() {
+export function useUpdateJob(options?: MutationNetworkOptions) {
   const queryClient = useQueryClient()
 
   return useMutation({
+    ...options,
     mutationFn: async ({ id, ...updates }: JobUpdate & { id: string }) => {
       const { data, error } = await api
         .from('jobs')
@@ -115,10 +117,11 @@ export function useUpdateJob() {
   })
 }
 
-export function useDeleteJob() {
+export function useDeleteJob(options?: MutationNetworkOptions) {
   const queryClient = useQueryClient()
 
   return useMutation({
+    ...options,
     mutationFn: async (id: string) => {
       const { error } = await api
         .from('jobs')
@@ -132,10 +135,11 @@ export function useDeleteJob() {
   })
 }
 
-export function useRescheduleJob() {
+export function useRescheduleJob(options?: MutationNetworkOptions) {
   const queryClient = useQueryClient()
 
   return useMutation({
+    ...options,
     mutationFn: async ({ jobId, newDate }: { jobId: string; newDate: string }) => {
       // First get the current job to save original_date
       const { data: job, error: fetchError } = await api

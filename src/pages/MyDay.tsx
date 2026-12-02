@@ -17,6 +17,8 @@ import type { JobWithCustomer } from '@/hooks/useJobs'
 import { addDays, formatDate, todayInLouisville } from '@/lib/dates'
 import { getJobAddress, getJobDisplayName } from '@/lib/prospect'
 import { setBusy } from '@/lib/swUpdate'
+import { ActionError, useActionError } from '@/components/common/ActionError'
+import { FIELD_MUTATION } from '@/lib/queryClient'
 
 function getToday() {
   return todayInLouisville()
@@ -30,11 +32,12 @@ type WorkflowState =
 
 export default function MyDay() {
   const { data: todayJobs, isLoading, isError: jobsFailed, isSuccess: jobsLoaded, isFetching: jobsFetching, refetch } = useJobs({ date: getToday() })
-  const updateJob = useUpdateJob()
-  const generateJobs = useGenerateUpcomingJobs()
-  const skipWeek = useSkipWeek()
-  const rescheduleJob = useRescheduleJob()
+  const updateJob = useUpdateJob(FIELD_MUTATION)
+  const generateJobs = useGenerateUpcomingJobs(FIELD_MUTATION)
+  const skipWeek = useSkipWeek(FIELD_MUTATION)
+  const rescheduleJob = useRescheduleJob(FIELD_MUTATION)
   const rainDay = useRainDayFlow(() => refetch())
+  const actionError = useActionError()
 
   const [workflow, setWorkflow] = useState<WorkflowState>({ step: 'idle' })
   const [showRainDay, setShowRainDay] = useState(false)
@@ -47,7 +50,7 @@ export default function MyDay() {
   const createNewJob = useCreateJob()
 
   const { data: reminders } = useTodayReminders()
-  const completeReminder = useCompleteReminder()
+  const completeReminder = useCompleteReminder(FIELD_MUTATION)
   const [checkedItems, setCheckedItems] = useState<Set<string>>(new Set())
   const [checklistExpanded, setChecklistExpanded] = useState(false)
   const [routeOrder, setRouteOrder] = useState<string[]>([])
@@ -70,7 +73,10 @@ export default function MyDay() {
   useEffect(() => {
     if (!hasGenerated.current) {
       hasGenerated.current = true
-      generateJobs.mutate(undefined, { onSuccess: () => refetch() })
+      generateJobs.mutate(undefined, {
+        onSuccess: () => refetch(),
+        onError: (err) => actionError.report('page', "Couldn't check for recurring visits. Today's list may be missing some", err),
+      })
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -153,6 +159,7 @@ export default function MyDay() {
   // --- Actions ---
 
   const handleStart = (job: JobWithCustomer) => {
+    actionError.clear()
     updateJob.mutate(
       { id: job.id, status: 'in_progress', actual_start_time: new Date().toISOString() },
       {
@@ -161,7 +168,8 @@ export default function MyDay() {
           // Open maps to the address (a prospect's address lives in customer_instructions)
           const address = getJobAddress(job)
           if (address) openInMapsApp(address)
-        }
+        },
+        onError: (err) => actionError.report(job.id, `Couldn't start ${getJobDisplayName(job) ?? 'this job'}`, err),
       }
     )
   }
@@ -401,6 +409,8 @@ export default function MyDay() {
         )
       })()}
 
+      <ActionError reported={actionError.reported} forKey="page" onDismiss={actionError.clear} />
+
       {rainDay.outcome && (
         <RainDayOutcome outcome={rainDay.outcome} onRetry={rainDay.retry} onDismiss={rainDay.dismiss} retrying={rainDay.isPending} />
       )}
@@ -457,6 +467,8 @@ export default function MyDay() {
             <button
               onClick={() => {
                 if (!rescheduleDate) return
+                actionError.clear()
+                const target = todayJobs?.find(j => j.id === rescheduleJobId)
                 rescheduleJob.mutate(
                   { jobId: rescheduleJobId, newDate: rescheduleDate },
                   {
@@ -464,6 +476,8 @@ export default function MyDay() {
                       setRescheduleJobId(null)
                       refetch()
                     },
+                    onError: (err) =>
+                      actionError.report('reschedule', `Couldn't move ${(target && getJobDisplayName(target)) ?? 'this job'}`, err),
                   }
                 )
               }}
@@ -479,6 +493,7 @@ export default function MyDay() {
               Cancel
             </button>
           </div>
+          <ActionError reported={actionError.reported} forKey="reschedule" onDismiss={actionError.clear} />
         </div>
       )}
 
@@ -486,6 +501,7 @@ export default function MyDay() {
       {reminders && reminders.filter(r => !r.is_completed).length > 0 && (
         <div className="mb-4 space-y-2">
           <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wider">Follow-Ups</h3>
+          <ActionError reported={actionError.reported} forKey="reminder" onDismiss={actionError.clear} />
           {reminders.filter(r => !r.is_completed).map((rem) => {
             const isOverdue = rem.reminder_date < getToday()
             const name = rem.customers?.name ?? rem.prospect_name ?? 'Unknown'
@@ -496,7 +512,13 @@ export default function MyDay() {
                 style={{ borderColor: '#8B7355', backgroundColor: '#f8f3ed' }}
               >
                 <button
-                  onClick={() => completeReminder.mutate(rem.id)}
+                  onClick={() => {
+                    actionError.clear()
+                    completeReminder.mutate(rem.id, {
+                      onError: (err) => actionError.report('reminder', `Couldn't mark the follow-up for ${name} done`, err),
+                    })
+                  }}
+                  aria-label={`Mark follow-up for ${name} done`}
                   className="mt-0.5 w-5 h-5 rounded border-2 flex-shrink-0 transition-colors"
                   style={{ borderColor: '#8B7355' }}
                   onMouseEnter={(e) => e.currentTarget.style.backgroundColor = '#e5d6c4'}
@@ -790,12 +812,18 @@ export default function MyDay() {
                       </button>
                       <button
                         onClick={() => {
+                          actionError.clear()
                           updateJob.mutate(
                             { id: job.id, status: 'completed', actual_end_time: new Date().toISOString() },
-                            { onSuccess: () => { setWorkflow({ step: 'idle' }); refetch() } }
+                            {
+                              onSuccess: () => { setWorkflow({ step: 'idle' }); refetch() },
+                              onError: (err) =>
+                                actionError.report(job.id, `Couldn't mark the quote visit for ${getJobDisplayName(job) ?? 'this customer'} done`, err),
+                            }
                           )
                         }}
-                        className="px-3 py-2.5 border border-gray-300 text-gray-600 rounded-md text-sm hover:bg-gray-50 transition-colors"
+                        disabled={updateJob.isPending}
+                        className="px-3 py-2.5 border border-gray-300 text-gray-600 rounded-md text-sm hover:bg-gray-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         Done
                       </button>
@@ -822,6 +850,10 @@ export default function MyDay() {
                   )}
                 </div>
               )}
+
+              <div className="pl-9">
+                <ActionError reported={actionError.reported} forKey={job.id} onDismiss={actionError.clear} />
+              </div>
 
               {/* Status for completed */}
               {job.status === 'completed' && (

@@ -4,6 +4,8 @@ import { useJobs, useUpdateJob, useDeleteJob, STATUS_OPTIONS, getServiceLabels }
 import type { JobWithCustomer } from '@/hooks/useJobs'
 import { formatDate, todayInLouisville } from '@/lib/dates'
 import { getJobAddress, getJobDisplayName } from '@/lib/prospect'
+import { ActionError, useActionError } from '@/components/common/ActionError'
+import { FIELD_MUTATION } from '@/lib/queryClient'
 
 function getToday() {
   return todayInLouisville()
@@ -16,8 +18,9 @@ export default function Jobs() {
     date: dateFilter || undefined,
     status: statusFilter || undefined,
   })
-  const updateJob = useUpdateJob()
-  const deleteJob = useDeleteJob()
+  const updateJob = useUpdateJob(FIELD_MUTATION)
+  const deleteJob = useDeleteJob(FIELD_MUTATION)
+  const actionError = useActionError()
 
   const handleStatusChange = (job: JobWithCustomer, newStatus: string) => {
     const updates: Record<string, unknown> = { id: job.id, status: newStatus }
@@ -29,12 +32,19 @@ export default function Jobs() {
       updates.actual_end_time = new Date().toISOString()
     }
 
-    updateJob.mutate(updates as Parameters<typeof updateJob.mutate>[0])
+    const verb = newStatus === 'in_progress' ? 'start' : 'complete'
+    actionError.clear()
+    updateJob.mutate(updates as Parameters<typeof updateJob.mutate>[0], {
+      onError: (err) => actionError.report(job.id, `Couldn't ${verb} ${getJobDisplayName(job) ?? 'this job'}`, err),
+    })
   }
 
-  const handleDelete = (id: string) => {
+  const handleDelete = (job: JobWithCustomer) => {
     if (confirm('Delete this job?')) {
-      deleteJob.mutate(id)
+      actionError.clear()
+      deleteJob.mutate(job.id, {
+        onError: (err) => actionError.report(job.id, `Couldn't delete ${getJobDisplayName(job) ?? 'this job'}`, err),
+      })
     }
   }
 
@@ -153,7 +163,8 @@ export default function Jobs() {
                     {job.status === 'scheduled' && (
                       <button
                         onClick={() => handleStatusChange(job, 'in_progress')}
-                        className="text-xs bg-yellow-100 text-yellow-700 px-2 py-1 rounded hover:bg-yellow-200 transition-colors"
+                        disabled={updateJob.isPending}
+                        className="text-xs bg-yellow-100 text-yellow-700 px-2 py-1 rounded hover:bg-yellow-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         Start
                       </button>
@@ -161,7 +172,8 @@ export default function Jobs() {
                     {job.status === 'in_progress' && (
                       <button
                         onClick={() => handleStatusChange(job, 'completed')}
-                        className="text-xs bg-green-100 text-green-700 px-2 py-1 rounded hover:bg-green-200 transition-colors"
+                        disabled={updateJob.isPending}
+                        className="text-xs bg-green-100 text-green-700 px-2 py-1 rounded hover:bg-green-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         Complete
                       </button>
@@ -173,13 +185,14 @@ export default function Jobs() {
                       Edit
                     </Link>
                     <button
-                      onClick={() => handleDelete(job.id)}
+                      onClick={() => handleDelete(job)}
                       className="text-xs bg-red-100 text-red-700 px-2 py-1 rounded font-medium hover:bg-red-200 transition-colors"
                     >
                       Delete
                     </button>
                   </div>
                 </div>
+                <ActionError reported={actionError.reported} forKey={job.id} onDismiss={actionError.clear} />
               </div>
             )
           })}
