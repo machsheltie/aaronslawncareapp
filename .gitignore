@@ -44,3 +44,6 @@ supabase/.temp/
 
 # test output
 .tmp
+
+# Local agent config can hold tokens: never commit
+.claude/settings.local.json
