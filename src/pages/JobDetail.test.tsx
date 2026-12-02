@@ -5,11 +5,13 @@ import { Route, Routes } from 'react-router-dom'
 import type { JobWithCustomer } from '@/hooks/useJobs'
 
 const updateMutate = vi.fn()
-let job: JobWithCustomer
+let job: JobWithCustomer | undefined
+let jobError: unknown = null
+const refetchJob = vi.fn()
 
 vi.mock('@/hooks/useJobs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useJobs')>()),
-  useJob: () => ({ data: job, isLoading: false, error: null }),
+  useJob: () => ({ data: job, isLoading: false, error: jobError, isError: jobError != null, isFetching: false, refetch: refetchJob }),
   useUpdateJob: () => ({ mutate: updateMutate }),
   useDeleteJob: () => ({ mutate: vi.fn() }),
   useRescheduleJob: () => ({ mutate: vi.fn(), isPending: false }),
@@ -19,6 +21,7 @@ vi.mock('@/components/payments/PaymentForm', () => ({ default: () => null }))
 
 import JobDetail from './JobDetail'
 import { renderWithProviders } from '@/test/render'
+import { ApiError } from '@/lib/api'
 
 function prospectVisit(status: string): JobWithCustomer {
   return {
@@ -47,6 +50,7 @@ function renderDetail() {
 
 describe('JobDetail for a quote visit with no customer', () => {
   it('shows the prospect and completes without opening the payment modal', async () => {
+    jobError = null
     job = prospectVisit('in_progress')
     const user = userEvent.setup()
     renderDetail()
@@ -61,8 +65,58 @@ describe('JobDetail for a quote visit with no customer', () => {
   })
 
   it('does not offer to create an invoice once completed', () => {
+    jobError = null
     job = prospectVisit('completed')
     renderDetail()
     expect(screen.queryByText('Create Invoice for This Job')).not.toBeInTheDocument()
+  })
+})
+
+describe('JobDetail when the job does not load', () => {
+  it.each([
+    ['a network failure', new TypeError('Failed to fetch')],
+    ['a 502', new ApiError('Bad Gateway', 'ERROR', 502)],
+    ['a 503', new ApiError('Database unavailable', 'DB_UNAVAILABLE', 503)],
+  ])('%s shows a retryable error, not "Job not found."', async (_name, err) => {
+    job = undefined
+    jobError = err
+    refetchJob.mockClear()
+    const user = userEvent.setup()
+    renderDetail()
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't load this job")
+    expect(screen.queryByText('Job not found.')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(refetchJob).toHaveBeenCalledTimes(1)
+  })
+
+  it('the API not-found reply (406 PGRST116) shows "Job not found."', () => {
+    job = undefined
+    jobError = new ApiError('JSON object requested, multiple (or no) rows returned (0 rows)', 'PGRST116', 406)
+    renderDetail()
+    expect(screen.getByText('Job not found.')).toBeInTheDocument()
+    expect(screen.queryByText("Couldn't load this job")).not.toBeInTheDocument()
+  })
+
+  it('offline (paused, no error, no data) says no signal, not "Job not found."', () => {
+    job = undefined
+    jobError = null
+    renderDetail()
+    expect(screen.getByRole('alert')).toHaveTextContent("No signal: can't load this job")
+    expect(screen.queryByText('Job not found.')).not.toBeInTheDocument()
+  })
+
+  it('a failed background refetch keeps showing the cached job', () => {
+    job = prospectVisit('scheduled')
+    jobError = new ApiError('Bad Gateway', 'ERROR', 502)
+    renderDetail()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByText('Pat Lee')).toBeInTheDocument()
+  })
+
+  it('a malformed job id (400) shows "Job not found."', () => {
+    job = undefined
+    jobError = new ApiError('bad id', 'BAD_REQUEST', 400)
+    renderDetail()
+    expect(screen.getByText('Job not found.')).toBeInTheDocument()
   })
 })

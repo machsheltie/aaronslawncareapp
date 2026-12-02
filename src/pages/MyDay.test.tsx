@@ -5,11 +5,14 @@ import type { JobWithCustomer } from '@/hooks/useJobs'
 
 const openInMapsApp = vi.fn()
 const updateJob = vi.fn()
-let jobs: JobWithCustomer[] = []
+let jobs: JobWithCustomer[] | undefined = []
+let jobsError = false
+let jobsPaused = false
+const refetchJobs = vi.fn()
 
 vi.mock('@/hooks/useJobs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useJobs')>()),
-  useJobs: () => ({ data: jobs, isLoading: false, refetch: vi.fn() }),
+  useJobs: () => ({ data: jobs, isLoading: false, isError: jobsError, isSuccess: !jobsError && !jobsPaused, isFetching: false, refetch: refetchJobs }),
   useUpdateJob: () => ({ mutate: updateJob, isPending: false }),
   useCreateJob: () => ({ mutateAsync: vi.fn() }),
   useRescheduleJob: () => ({ mutate: vi.fn(), isPending: false }),
@@ -69,6 +72,8 @@ function quoteVisit(status: 'scheduled' | 'in_progress'): JobWithCustomer {
 describe('MyDay quote visit for a prospect (no customer)', () => {
   beforeEach(() => {
     jobs = [quoteVisit('in_progress')]
+    jobsError = false
+    jobsPaused = false
   })
 
   it('shows the prospect name on the card', () => {
@@ -91,5 +96,50 @@ describe('MyDay quote visit for a prospect (no customer)', () => {
     renderWithProviders(<MyDay />)
     await user.click(screen.getByRole('button', { name: /Start/ }))
     expect(openInMapsApp).toHaveBeenCalledWith('9 Elm St, Louisville KY')
+  })
+})
+
+describe('MyDay when the jobs request fails', () => {
+  beforeEach(() => {
+    refetchJobs.mockClear()
+    jobsPaused = false
+  })
+
+  it('shows a retryable error, never the day-off message', () => {
+    jobs = undefined
+    jobsError = true
+    renderWithProviders(<MyDay />)
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't load today's jobs")
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    expect(screen.queryByText(/No jobs today/)).not.toBeInTheDocument()
+  })
+
+  it('Retry calls refetch exactly once', async () => {
+    jobs = undefined
+    jobsError = true
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(refetchJobs).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows the day-off message and no alert when the query succeeded with zero jobs', () => {
+    jobs = []
+    jobsError = false
+    renderWithProviders(<MyDay />)
+    expect(screen.getByText(/No jobs today/)).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('offline (paused, no data) says there is no signal, not a day off', async () => {
+    jobs = undefined
+    jobsError = false
+    jobsPaused = true
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    expect(screen.getByRole('alert')).toHaveTextContent("No signal: can't load today's jobs")
+    expect(screen.queryByText(/No jobs today/)).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(refetchJobs).toHaveBeenCalledTimes(1)
   })
 })

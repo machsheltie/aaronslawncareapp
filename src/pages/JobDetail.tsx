@@ -12,7 +12,7 @@ import { getJobAddress, getJobDisplayName, getJobPhone } from '@/lib/prospect'
 export default function JobDetail() {
   const { id } = useParams()
   const navigate = useNavigate()
-  const { data: job, isLoading, error } = useJob(id)
+  const { data: job, isLoading, isFetching, error, refetch } = useJob(id)
   const updateJob = useUpdateJob()
   const deleteJob = useDeleteJob()
   const rescheduleJob = useRescheduleJob()
@@ -46,7 +46,46 @@ export default function JobDetail() {
     )
   }
 
-  if (error || !job) {
+  // The API answers a .single() with no matching row as 406 / PGRST116 (a
+  // malformed id gets 400/404). Anything else (network drop, 5xx, timeout) is
+  // a failed load, not a missing job. No error and no data means the request
+  // is paused waiting for signal.
+  const errStatus = (error as { status?: unknown } | null)?.status
+  const notFound =
+    error != null &&
+    typeof error === 'object' &&
+    ((error as { code?: unknown }).code === 'PGRST116' || errStatus === 400 || errStatus === 404)
+  const loadFailed = !job && !notFound && (error != null || id !== undefined)
+
+  if (loadFailed) {
+    return (
+      <div className="max-w-lg mx-auto py-8">
+        <div role="alert" className="bg-red-50 border-2 border-red-300 rounded-lg p-6 text-center">
+          <p className="text-xl font-bold text-red-800 mb-2">
+            {error != null ? "Couldn't load this job" : "No signal: can't load this job"}
+          </p>
+          <p className="text-base text-red-900 mb-5">
+            {error != null
+              ? 'The job is not gone. Check your signal, then tap Retry.'
+              : "It will appear when you're back online."}
+          </p>
+          <button
+            type="button"
+            disabled={isFetching}
+            onClick={() => refetch()}
+            className="w-full min-h-14 bg-brand-green text-white text-lg font-semibold rounded-lg px-6 py-3 hover:opacity-90 transition-opacity disabled:opacity-60"
+          >
+            {isFetching ? 'Retrying...' : 'Retry'}
+          </button>
+        </div>
+        <div className="text-center mt-4">
+          <Link to="/jobs" className="text-brand-green hover:underline">Back to jobs</Link>
+        </div>
+      </div>
+    )
+  }
+
+  if (!job) {
     return (
       <div className="text-center py-12">
         <p className="text-red-500 mb-4">Job not found.</p>

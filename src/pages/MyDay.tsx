@@ -26,7 +26,7 @@ type WorkflowState =
   | { step: 'payment_method'; jobId: string; photoFile?: File }
 
 export default function MyDay() {
-  const { data: todayJobs, isLoading, refetch } = useJobs({ date: getToday() })
+  const { data: todayJobs, isLoading, isError: jobsFailed, isSuccess: jobsLoaded, isFetching: jobsFetching, refetch } = useJobs({ date: getToday() })
   const updateJob = useUpdateJob()
   const generateJobs = useGenerateUpcomingJobs()
   const skipWeek = useSkipWeek()
@@ -203,6 +203,33 @@ export default function MyDay() {
     return (
       <div className="flex justify-center py-12">
         <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-green" />
+      </div>
+    )
+  }
+
+  // Show the day-off message only after a successful load. No data and no
+  // success means the request failed, or is paused waiting for signal.
+  if (!jobsLoaded && !todayJobs) {
+    return (
+      <div className="max-w-lg mx-auto">
+        <div role="alert" className="bg-red-50 border-2 border-red-300 rounded-lg p-6 text-center">
+          <p className="text-xl font-bold text-red-800 mb-2">
+            {jobsFailed ? "Couldn't load today's jobs" : "No signal: can't load today's jobs"}
+          </p>
+          <p className="text-base text-red-900 mb-5">
+            {jobsFailed
+              ? 'Your jobs are not gone. Check your signal, then tap Retry.'
+              : "They'll appear when you're back online."}
+          </p>
+          <button
+            type="button"
+            disabled={jobsFetching}
+            onClick={() => refetch()}
+            className="w-full min-h-14 bg-brand-green text-white text-lg font-semibold rounded-lg px-6 py-3 hover:opacity-90 transition-opacity disabled:opacity-60"
+          >
+            {jobsFetching ? 'Retrying...' : 'Retry'}
+          </button>
+        </div>
       </div>
     )
   }
