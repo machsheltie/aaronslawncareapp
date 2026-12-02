@@ -163,3 +163,17 @@ describe('Schedules: Delete', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })
+
+describe('Schedules: Edit (alc-d50)', () => {
+  it('acceptance 1: every schedule row has an Edit link to /schedules/:id/edit, paused or not', async () => {
+    serve(undefined, { ...SCHEDULE, is_active: false, paused_at: '2026-12-01T00:00:00Z' })
+    renderWithProviders(<Schedules />)
+    const edit = await screen.findByRole('link', { name: 'Edit' })
+    expect(edit).toHaveAttribute('href', '/schedules/s-1/edit')
+  })
+
+  it('links to the new-schedule form', async () => {
+    renderWithProviders(<Schedules />)
+    expect(await screen.findByRole('link', { name: '+ New Schedule' })).toHaveAttribute('href', '/schedules/new')
+  })
+})

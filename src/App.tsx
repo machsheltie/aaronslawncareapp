@@ -11,6 +11,7 @@ import Jobs from '@/pages/Jobs'
 import JobDetail from '@/pages/JobDetail'
 import JobForm from '@/pages/JobForm'
 import Schedules from '@/pages/Schedules'
+import ScheduleForm from '@/pages/ScheduleForm'
 import Invoices from '@/pages/Invoices'
 import InvoiceForm from '@/pages/InvoiceForm'
 import InvoiceDetail from '@/pages/InvoiceDetail'
@@ -53,6 +54,8 @@ function App() {
             <Route path="/jobs/:id" element={<JobDetail />} />
             <Route path="/jobs/:id/edit" element={<JobForm />} />
             <Route path="/schedules" element={<Schedules />} />
+            <Route path="/schedules/new" element={<ScheduleForm />} />
+            <Route path="/schedules/:id/edit" element={<ScheduleForm />} />
             <Route path="/documents" element={<Documents />} />
             <Route path="/documents/invoices" element={<Invoices />} />
             <Route path="/documents/invoices/new" element={<InvoiceForm />} />

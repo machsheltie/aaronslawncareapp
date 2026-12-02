@@ -2,6 +2,7 @@
 // alc-nrs: pausing a schedule cancels its future visits, and deleting a schedule never goes ahead
 // when cancelling its visits failed. alc-a66: the pause marks the visits it cancels
 // (cancel_reason 'paused') and resuming puts back only those, leaving skip dates out.
+// alc-d50: editing a schedule brings its future visits in line.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createElement, type ReactNode } from 'react'
 import { renderHook } from '@testing-library/react'
@@ -43,7 +44,7 @@ vi.mock('@/lib/api', () => {
   return { api: { from: (table: string) => new Builder(table) } }
 })
 
-import { usePauseSchedule, useDeleteRecurringSchedule } from './useRecurringSchedules'
+import { usePauseSchedule, useDeleteRecurringSchedule, useUpdateRecurringSchedule } from './useRecurringSchedules'
 
 // 21:30 on 2 Dec in Louisville is already 3 Dec in UTC: the "today" the hooks use must be Dec 2.
 const NOW = '2026-12-03T02:30:00Z'
@@ -228,5 +229,391 @@ describe('useDeleteRecurringSchedule', () => {
 
     await expect(result.current.mutateAsync({ id: 's-1', cancelFutureJobs: true })).rejects.toThrow('Server unreachable')
     expect(callsTo('recurring_schedules', 'delete')).toHaveLength(0)
+  })
+})
+
+// alc-d50: editing a schedule. Weekly on Wednesdays from Wed 4 Nov; generated on Wed 2 Dec: visits
+// Dec 2, 9, 16, 23, 30 (last_generated_date Dec 30), all still 'scheduled'.
+describe('useUpdateRecurringSchedule: editing a schedule', () => {
+  const EDITABLE = {
+    id: 's-1', customer_id: 'c-1', service_type: 'mowing', frequency: 'weekly', start_date: '2026-11-04', end_date: null,
+    preferred_time: '08:00:00', estimated_price: 60, notes: 'Gate code 1234', customer_instructions: null,
+    last_generated_date: '2026-12-30', is_active: true, paused_at: null, pause_reason: null,
+  }
+  const AHEAD = ['2026-12-02', '2026-12-09', '2026-12-16', '2026-12-23', '2026-12-30'].map((d) => ({ id: `j-${d.slice(5)}`, scheduled_date: d }))
+  const jobId = (date: string) => `j-${date.slice(5)}`
+
+  type Visit = { id: string; scheduled_date: string }
+  type Setup = { schedule?: Record<string, unknown>; ahead?: Visit[]; editCancelled?: Visit[]; invoiced?: string[]; skips?: string[] }
+  // The schedule row, the visits still to come (scheduled, or cancelled by an earlier edit), the
+  // invoices on them and the skip dates, as the server holds them. `ahead` answers whatever the
+  // lookup asks for except the edit-cancelled visits, which `editCancelled` answers.
+  function serve({ schedule = EDITABLE, ahead = AHEAD, editCancelled = [], invoiced = [], skips = [] }: Setup = {}) {
+    fake.respond = (c) => {
+      if (c.table === 'recurring_schedules' && c.action === 'select') return { data: schedule, error: null }
+      if (c.table === 'jobs' && c.action === 'select') {
+        const edited = c.filters.some(([col, , v]) => col === 'cancel_reason' && v === 'schedule_edit')
+        return { data: edited ? editCancelled : ahead, error: null }
+      }
+      if (c.table === 'invoices') return { data: invoiced.map((job_id) => ({ job_id })), error: null }
+      if (c.table === 'schedule_skips') return { data: skips.map((d) => ({ skip_date: d })), error: null }
+      return { data: null, error: null }
+    }
+  }
+  const edit = async (changes: Record<string, unknown>) => {
+    const { result } = renderHook(() => useUpdateRecurringSchedule(), { wrapper: wrap() })
+    return result.current.mutateAsync({ id: 's-1', changes })
+  }
+  const jobUpdates = () => callsTo('jobs', 'update')
+  const scheduleUpdates = () => callsTo('recurring_schedules', 'update')
+  const cancelsOf = () => jobUpdates().filter((u) => (u.values as { status?: string }).status === 'cancelled')
+  const generatedDates = () => (callsTo('jobs', 'insert')[0]?.values as { scheduled_date: string }[] | undefined)?.map((r) => r.scheduled_date) ?? []
+  const idsOf = (c: Call) => filtersOf(c).find((f) => f.col === 'id' && f.op === 'in')?.value
+  const ONLY_FUTURE_SCHEDULED = [
+    { col: 'recurring_schedule_id', op: 'eq', value: 's-1' },
+    { col: 'status', op: 'eq', value: 'scheduled' },
+    { col: 'scheduled_date', op: 'gte', value: LOUISVILLE_TODAY },
+  ]
+
+  beforeEach(() => serve())
+
+  describe('price, time, service, notes', () => {
+    it("acceptance 2: a new price updates the schedule row, then sends one jobs update with the new price, limited to that schedule's scheduled visits from the Louisville today", async () => {
+      await edit({ estimated_price: 85 })
+
+      expect(scheduleUpdates()).toHaveLength(1)
+      expect(scheduleUpdates()[0].values).toMatchObject({ estimated_price: 85 })
+      expect(filtersOf(scheduleUpdates()[0])).toEqual([{ col: 'id', op: 'eq', value: 's-1' }])
+
+      expect(jobUpdates()).toHaveLength(1)
+      expect(jobUpdates()[0].values).toEqual({ estimated_price: 85 })
+      expect(filtersOf(jobUpdates()[0])).toEqual(expect.arrayContaining(ONLY_FUTURE_SCHEDULED))
+      // named by id, so a visit that stopped being scheduled meanwhile is not matched
+      expect(idsOf(jobUpdates()[0])).toEqual(AHEAD.map((j) => j.id))
+      // price is not a change of pattern: nothing is cancelled or generated
+      expect(callsTo('jobs', 'insert')).toHaveLength(0)
+      expect(scheduleUpdates()[0].values).not.toHaveProperty('last_generated_date')
+    })
+
+    it('acceptance 2: sends only the fields that changed, so an unchanged schedule note does not overwrite a hand-edited one on a visit', async () => {
+      await edit({ estimated_price: 85, notes: 'Gate code 1234', preferred_time: '08:00', service_type: 'mowing' })
+      expect(jobUpdates()[0].values).toEqual({ estimated_price: 85 })
+    })
+
+    it('a new time, service, notes and instructions reach the visits under the visit column names', async () => {
+      await edit({ preferred_time: '09:30', service_type: 'edging', notes: 'Use the side gate', customer_instructions: 'Dog in yard' })
+      expect(jobUpdates()).toHaveLength(1)
+      expect(jobUpdates()[0].values).toEqual({
+        scheduled_time_start: '09:30', service_type: 'edging', notes: 'Use the side gate', customer_instructions: 'Dog in yard',
+      })
+    })
+
+    it('clearing the price clears it on the visits too', async () => {
+      await edit({ estimated_price: null })
+      expect(jobUpdates()[0].values).toEqual({ estimated_price: null })
+    })
+
+    it('acceptance 2: every update to jobs carries the schedule, status scheduled and from-today filters; none is sent without them', async () => {
+      await edit({ estimated_price: 85, frequency: 'biweekly', end_date: '2027-03-01' })
+      expect(jobUpdates().length).toBeGreaterThan(0)
+      for (const u of jobUpdates()) expect(filtersOf(u)).toEqual(expect.arrayContaining(ONLY_FUTURE_SCHEDULED))
+    })
+
+    it('acceptance 4: the visits it targets are looked up as scheduled ones (or ones an earlier edit cancelled), and each update re-checks that, so a completed or in-progress visit is never in the target set', async () => {
+      await edit({ estimated_price: 85, frequency: 'biweekly' })
+      const status = (c: Call) => filtersOf(c).find((f) => f.col === 'status')
+      const reason = (c: Call) => filtersOf(c).find((f) => f.col === 'cancel_reason')
+      const lookups = callsTo('jobs', 'select')
+      expect(lookups.length).toBeGreaterThan(0)
+      for (const c of [...lookups, ...jobUpdates()]) {
+        const isScheduled = status(c)?.value === 'scheduled'
+        const isEditCancelled = status(c)?.value === 'cancelled' && reason(c)?.value === 'schedule_edit'
+        expect(isScheduled || isEditCancelled).toBe(true)
+      }
+    })
+
+    it('leaves a visit that already has an invoice alone', async () => {
+      serve({ invoiced: [jobId('2026-12-09')] })
+      await edit({ estimated_price: 85 })
+      expect(idsOf(jobUpdates()[0])).toEqual(AHEAD.filter((j) => j.scheduled_date !== '2026-12-09').map((j) => j.id))
+    })
+
+    it('a time written 08:00 is the same as the stored 08:00:00: nothing is sent', async () => {
+      await edit({ preferred_time: '08:00', estimated_price: 60 })
+      expect(jobUpdates()).toHaveLength(0)
+      expect(scheduleUpdates()).toHaveLength(0)
+    })
+
+    it('with no visits to come, the schedule is still updated and no visit update is sent', async () => {
+      serve({ ahead: [] })
+      await edit({ estimated_price: 85 })
+      expect(scheduleUpdates()).toHaveLength(1)
+      expect(jobUpdates()).toHaveLength(0)
+    })
+
+    it('updates the visits before the schedule row, so a failed save can be retried and still reach the visits', async () => {
+      await edit({ estimated_price: 85 })
+      const visits = fake.calls.findIndex((c) => c.table === 'jobs' && c.action === 'update')
+      const row = fake.calls.findIndex((c) => c.table === 'recurring_schedules' && c.action === 'update')
+      expect(visits).toBeGreaterThanOrEqual(0)
+      expect(row).toBeGreaterThan(visits)
+    })
+
+    it('when the visits cannot be updated, the schedule is not changed and the save rejects with that error', async () => {
+      const base = fake.respond
+      fake.respond = (c) => (c.table === 'jobs' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
+      await expect(edit({ estimated_price: 85 })).rejects.toThrow('Server unreachable')
+      expect(scheduleUpdates()).toHaveLength(0)
+    })
+
+    it('when the schedule cannot be saved, it rejects with that error', async () => {
+      const base = fake.respond
+      fake.respond = (c) => (c.table === 'recurring_schedules' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
+      await expect(edit({ estimated_price: 85 })).rejects.toThrow('Server unreachable')
+    })
+  })
+
+  describe('frequency, start date, end date', () => {
+    it('acceptance 3: weekly to biweekly cancels the visits that are not on the new pattern, then generates from the next due date, 14 days apart', async () => {
+      await edit({ frequency: 'biweekly' })
+
+      // Dec 9 and Dec 23 are not on the new pattern; Dec 2, 16, 30 already are and stay.
+      expect(cancelsOf()).toHaveLength(1)
+      // with its own reason, so a later edit can tell it from a skip or a cancel by hand
+      expect(cancelsOf()[0].values).toEqual({ status: 'cancelled', cancel_reason: 'schedule_edit' })
+      expect(idsOf(cancelsOf()[0])).toEqual([jobId('2026-12-09'), jobId('2026-12-23')])
+      expect(filtersOf(cancelsOf()[0])).toEqual(expect.arrayContaining(ONLY_FUTURE_SCHEDULED))
+
+      // generation runs for the new pattern, conflicts with kept visits ignored
+      const inserts = callsTo('jobs', 'insert')
+      expect(inserts).toHaveLength(1)
+      expect(inserts[0].options).toMatchObject({ ignoreConflicts: true })
+      expect(generatedDates()).toEqual(['2026-12-02', '2026-12-16', '2026-12-30'])
+      expect(scheduleUpdates()[0].values).toMatchObject({ frequency: 'biweekly' })
+    })
+
+    it('acceptance 3: the order is cancel, then save the schedule, then generate', async () => {
+      await edit({ frequency: 'biweekly' })
+      const cancel = fake.calls.findIndex((c) => c.table === 'jobs' && c.action === 'update')
+      const save = fake.calls.findIndex((c) => c.table === 'recurring_schedules' && c.action === 'update')
+      const insert = fake.calls.findIndex((c) => c.table === 'jobs' && c.action === 'insert')
+      expect(cancel).toBeGreaterThanOrEqual(0)
+      expect(save).toBeGreaterThan(cancel)
+      expect(insert).toBeGreaterThan(save)
+    })
+
+    it('generation starts again from the start date: the old marker (Dec 30) is cleared so it cannot cut the new pattern off', async () => {
+      await edit({ frequency: 'monthly' })
+      expect(scheduleUpdates()[0].values).toMatchObject({ frequency: 'monthly', last_generated_date: null })
+      // the generator then moves the marker to the last date it generated
+      const marker = scheduleUpdates()[1]
+      expect(marker.values).toEqual({ last_generated_date: expect.any(String) })
+    })
+
+    it('a skip date is not generated again', async () => {
+      serve({ skips: ['2026-12-16'] })
+      await edit({ frequency: 'biweekly' })
+      expect(generatedDates()).toEqual(['2026-12-02', '2026-12-30'])
+    })
+
+    it('a new start date is regenerated the same way, from that date', async () => {
+      await edit({ start_date: '2026-12-10' })
+      // Thursdays from Dec 10: Dec 2 to 9 are not on the pattern, Dec 10, 17, 24 (and 31) are.
+      expect(idsOf(cancelsOf()[0])).toEqual(AHEAD.map((j) => j.id))
+      expect(generatedDates()).toEqual(['2026-12-10', '2026-12-17', '2026-12-24'])
+    })
+
+    it('an earlier end date cancels the visits after it, and the old marker stays', async () => {
+      await edit({ end_date: '2026-12-16' })
+      expect(cancelsOf()).toHaveLength(1)
+      expect(idsOf(cancelsOf()[0])).toEqual([jobId('2026-12-23'), jobId('2026-12-30')])
+      expect(callsTo('jobs', 'insert')).toHaveLength(0)
+      expect(scheduleUpdates()[0].values).toEqual({ end_date: '2026-12-16' })
+    })
+
+    it('a later end date cancels nothing, and a visit a rain day moved to another day survives the change', async () => {
+      serve({ ahead: [...AHEAD, { id: 'j-moved', scheduled_date: '2026-12-10' }] })
+      await edit({ end_date: '2027-06-01' })
+      expect(jobUpdates()).toHaveLength(0)
+      expect(scheduleUpdates()[0].values).toEqual({ end_date: '2027-06-01' })
+    })
+
+    it('a visit that has an invoice is not cancelled either', async () => {
+      serve({ invoiced: [jobId('2026-12-09')] })
+      await edit({ frequency: 'biweekly' })
+      expect(idsOf(cancelsOf()[0])).toEqual([jobId('2026-12-23')])
+    })
+
+    it('when cancelling the stale visits fails, the schedule is not changed and the save rejects with that error', async () => {
+      const base = fake.respond
+      fake.respond = (c) => (c.table === 'jobs' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
+      await expect(edit({ frequency: 'biweekly' })).rejects.toThrow('Server unreachable')
+      expect(scheduleUpdates()).toHaveLength(0)
+      expect(callsTo('jobs', 'insert')).toHaveLength(0)
+    })
+
+    it('when generation fails after the schedule is saved, the save still succeeds (the next My Day visit generates the rest)', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const base = fake.respond
+      fake.respond = (c) => (c.table === 'jobs' && c.action === 'insert' ? { data: null, error: new Error('Server unreachable') } : base(c))
+      await expect(edit({ frequency: 'biweekly' })).resolves.toBeDefined()
+      expect(scheduleUpdates()[0].values).toMatchObject({ frequency: 'biweekly', last_generated_date: null })
+    })
+
+    it('price and frequency together: the price goes onto the visits first, then the stale ones are cancelled', async () => {
+      await edit({ estimated_price: 85, frequency: 'biweekly' })
+      expect(jobUpdates().map((u) => Object.keys(u.values as object).join(','))).toEqual(['estimated_price', 'status,cancel_reason'])
+    })
+    describe('visits an earlier edit cancelled (round 2)', () => {
+      // biweekly now, Dec 9 and Dec 23 cancelled by the edit that made it so; going back to weekly
+      const BIWEEKLY = { ...EDITABLE, frequency: 'biweekly' }
+      const EDITED = [jobId('2026-12-09'), jobId('2026-12-23')].map((id, i) => ({ id, scheduled_date: ['2026-12-09', '2026-12-23'][i] }))
+      const ON_BIWEEKLY = AHEAD.filter((v) => ['2026-12-02', '2026-12-16', '2026-12-30'].includes(v.scheduled_date))
+      const revives = () => jobUpdates().filter((u) => (u.values as { status?: string }).status === 'scheduled')
+
+      it('weekly again: brings back the visits the first edit cancelled, as scheduled, only while they are still edit-cancelled, with the schedule values', async () => {
+        serve({ schedule: BIWEEKLY, ahead: ON_BIWEEKLY, editCancelled: EDITED })
+        await edit({ frequency: 'weekly', estimated_price: 95 })
+
+        expect(revives()).toHaveLength(1)
+        expect(revives()[0].values).toEqual({
+          status: 'scheduled', cancel_reason: null, service_type: 'mowing', scheduled_time_start: '08:00:00',
+          estimated_price: 95, notes: 'Gate code 1234', customer_instructions: null,
+        })
+        expect(idsOf(revives()[0])).toEqual(EDITED.map((v) => v.id))
+        expect(filtersOf(revives()[0])).toEqual(
+          expect.arrayContaining([
+            { col: 'recurring_schedule_id', op: 'eq', value: 's-1' },
+            { col: 'status', op: 'eq', value: 'cancelled' },
+            { col: 'cancel_reason', op: 'eq', value: 'schedule_edit' },
+            { col: 'scheduled_date', op: 'gte', value: LOUISVILLE_TODAY },
+          ]),
+        )
+        expect(cancelsOf()).toHaveLength(0)
+      })
+
+      it('looks for them only among visits still to come that an edit cancelled, never a pause, hand or skip cancel', async () => {
+        serve({ schedule: BIWEEKLY, ahead: ON_BIWEEKLY, editCancelled: EDITED })
+        await edit({ frequency: 'weekly' })
+        const lookup = callsTo('jobs', 'select').find((c) => c.filters.some(([, , v]) => v === 'schedule_edit'))
+        expect(filtersOf(lookup!)).toEqual(
+          expect.arrayContaining([
+            { col: 'recurring_schedule_id', op: 'eq', value: 's-1' },
+            { col: 'status', op: 'eq', value: 'cancelled' },
+            { col: 'cancel_reason', op: 'eq', value: 'schedule_edit' },
+            { col: 'scheduled_date', op: 'gte', value: LOUISVILLE_TODAY },
+            { col: 'deleted_at', op: 'is', value: null },
+          ]),
+        )
+      })
+
+      it('brings back only the dates the schedule now needs: not a skip date, not one with an invoice', async () => {
+        serve({ schedule: BIWEEKLY, ahead: ON_BIWEEKLY, editCancelled: EDITED, skips: ['2026-12-09'], invoiced: [jobId('2026-12-23')] })
+        await edit({ frequency: 'weekly' })
+        expect(revives()).toHaveLength(0)
+      })
+
+      it('a start date moved back brings back the visits on the restored dates, and cancels the ones the other date generated', async () => {
+        const THURSDAYS = ['2026-12-10', '2026-12-17', '2026-12-24'].map((d) => ({ id: `t-${d.slice(5)}`, scheduled_date: d }))
+        serve({ schedule: { ...EDITABLE, start_date: '2026-12-10', last_generated_date: '2026-12-24' }, ahead: THURSDAYS, editCancelled: AHEAD })
+        await edit({ start_date: '2026-11-04' })
+        expect(idsOf(revives()[0])).toEqual(AHEAD.map((v) => v.id))
+        expect(idsOf(cancelsOf()[0])).toEqual(THURSDAYS.map((v) => v.id))
+      })
+
+      it('a later end date brings back the visits an earlier end date cut, and keeps the old marker', async () => {
+        const CUT = ['2026-12-23', '2026-12-30'].map((d) => ({ id: `j-${d.slice(5)}`, scheduled_date: d }))
+        serve({ schedule: { ...EDITABLE, end_date: '2026-12-16' }, ahead: AHEAD.slice(0, 3), editCancelled: CUT })
+        await edit({ end_date: '2027-06-01' })
+        expect(idsOf(revives()[0])).toEqual(CUT.map((v) => v.id))
+        expect(scheduleUpdates()[0].values).toEqual({ end_date: '2027-06-01' })
+      })
+
+      it('a price-only edit brings nothing back (it does not even look)', async () => {
+        serve({ editCancelled: EDITED })
+        await edit({ estimated_price: 85 })
+        expect(revives()).toHaveLength(0)
+        expect(callsTo('jobs', 'select').some((c) => c.filters.some(([, , v]) => v === 'schedule_edit'))).toBe(false)
+      })
+
+      it('when bringing them back fails, the schedule is not changed and the save rejects with that error', async () => {
+        serve({ schedule: BIWEEKLY, ahead: ON_BIWEEKLY, editCancelled: EDITED })
+        const base = fake.respond
+        fake.respond = (c) => (c.table === 'jobs' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
+        await expect(edit({ frequency: 'weekly' })).rejects.toThrow('Server unreachable')
+        expect(scheduleUpdates()).toHaveLength(0)
+      })
+    })
+  })
+
+  describe('a paused schedule', () => {
+    const PAUSED = { ...EDITABLE, is_active: false, paused_at: '2026-12-01T00:00:00Z' }
+    const PAUSED_VISITS = AHEAD.slice(1)
+
+    it("a new price goes onto the visits the pause cancelled (still to come), so resuming brings them back at the new price; no 'scheduled' visit is targeted", async () => {
+      serve({ schedule: PAUSED, ahead: PAUSED_VISITS })
+      await edit({ estimated_price: 85 })
+      expect(jobUpdates()).toHaveLength(1)
+      expect(jobUpdates()[0].values).toEqual({ estimated_price: 85 })
+      expect(filtersOf(jobUpdates()[0])).toEqual(
+        expect.arrayContaining([
+          { col: 'recurring_schedule_id', op: 'eq', value: 's-1' },
+          { col: 'status', op: 'eq', value: 'cancelled' },
+          { col: 'cancel_reason', op: 'eq', value: 'paused' },
+          { col: 'scheduled_date', op: 'gte', value: LOUISVILLE_TODAY },
+        ]),
+      )
+      expect(scheduleUpdates()[0].values).toEqual({ estimated_price: 85 })
+    })
+
+    it('a visit on a date skipped while paused is not changed: only the other paused visits take the new price', async () => {
+      serve({ schedule: PAUSED, ahead: PAUSED_VISITS, skips: ['2026-12-16'] })
+      await edit({ estimated_price: 85, notes: 'New note' })
+      expect(jobUpdates()).toHaveLength(1)
+      expect(idsOf(jobUpdates()[0])).toEqual(PAUSED_VISITS.filter((v) => v.scheduled_date !== '2026-12-16').map((v) => v.id))
+    })
+
+    it('changing how often it repeats is refused until it is resumed, and nothing is written', async () => {
+      serve({ schedule: PAUSED, ahead: PAUSED_VISITS })
+      await expect(edit({ frequency: 'biweekly' })).rejects.toThrow(/resume/i)
+      expect(jobUpdates()).toHaveLength(0)
+      expect(scheduleUpdates()).toHaveLength(0)
+    })
+  })
+
+  describe('a one-time schedule', () => {
+    it('takes a price change, but its frequency and date are refused (change the job itself)', async () => {
+      serve({ schedule: { ...EDITABLE, frequency: 'one_time', last_generated_date: '2026-12-09' } })
+      await expect(edit({ frequency: 'weekly' })).rejects.toThrow(/one-time/i)
+      await expect(edit({ start_date: '2026-12-10' })).rejects.toThrow(/one-time/i)
+      expect(scheduleUpdates()).toHaveLength(0)
+      await edit({ estimated_price: 85 })
+      expect(jobUpdates()[0].values).toEqual({ estimated_price: 85 })
+    })
+  })
+
+  it('changing nothing sends nothing', async () => {
+    await edit({ estimated_price: 60, notes: 'Gate code 1234' })
+    expect(jobUpdates()).toHaveLength(0)
+    expect(scheduleUpdates()).toHaveLength(0)
+  })
+
+  it('rejects when the schedule cannot be read', async () => {
+    fake.respond = (c) => (c.table === 'recurring_schedules' ? { data: null, error: new Error('Server unreachable') } : { data: [], error: null })
+    await expect(edit({ estimated_price: 85 })).rejects.toThrow('Server unreachable')
+    expect(jobUpdates()).toHaveLength(0)
+  })
+})
+
+describe('useUpdateRecurringSchedule: fields not given (alc-d50)', () => {
+  it('a field left out (undefined, as a disabled form input gives) is not a change to blank', async () => {
+    fake.respond = (c) =>
+      c.table === 'recurring_schedules' && c.action === 'select'
+        ? { data: { ...SCHEDULE, is_active: true, paused_at: null, estimated_price: 60, frequency: 'weekly', notes: 'Gate code 1234' }, error: null }
+        : { data: [], error: null }
+    const { result } = renderHook(() => useUpdateRecurringSchedule(), { wrapper: wrap() })
+    await result.current.mutateAsync({ id: 's-1', changes: { estimated_price: 85, frequency: undefined, start_date: undefined, notes: undefined } })
+
+    expect(callsTo('recurring_schedules', 'update')[0].values).toEqual({ estimated_price: 85 })
   })
 })

@@ -63,12 +63,20 @@ Reason (optional):`,
           <h2 className="text-2xl font-bold text-gray-800">Recurring Schedules</h2>
           <p className="text-sm text-gray-500 mt-1">Jobs are auto-generated 4 weeks ahead</p>
         </div>
-        <Link
-          to="/jobs/new"
-          className="inline-flex items-center justify-center bg-brand-green text-white px-4 py-2 rounded-md font-medium hover:bg-brand-accent transition-colors"
-        >
-          + New Job
-        </Link>
+        <div className="flex flex-wrap gap-2">
+          <Link
+            to="/schedules/new"
+            className="inline-flex items-center justify-center border border-brand-green text-brand-green px-4 py-2 rounded-md font-medium hover:bg-green-50 transition-colors"
+          >
+            + New Schedule
+          </Link>
+          <Link
+            to="/jobs/new"
+            className="inline-flex items-center justify-center bg-brand-green text-white px-4 py-2 rounded-md font-medium hover:bg-brand-accent transition-colors"
+          >
+            + New Job
+          </Link>
+        </div>
       </div>
 
       <FormError className="mb-4" message={actionError} />
@@ -137,6 +145,12 @@ Reason (optional):`,
                         Skip Week
                       </button>
                     )}
+                    <Link
+                      to={`/schedules/${schedule.id}/edit`}
+                      className="text-xs bg-gray-100 text-gray-700 px-2 py-1 rounded hover:bg-gray-200 transition-colors"
+                    >
+                      Edit
+                    </Link>
                     <button
                       onClick={() => handleDelete(schedule.id, schedule.customers?.name ?? '')}
                       className="text-xs text-red-500 hover:text-red-700 px-2 py-1"

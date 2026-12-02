@@ -3,6 +3,7 @@ import { api } from '@/lib/api'
 import type { MutationNetworkOptions } from '@/lib/queryClient'
 import { todayInLouisville } from '@/lib/dates'
 import { generateJobsForSchedule as generate, type GeneratorStore } from '@/lib/generateJobs'
+import { scheduleDatesToGenerate } from '@/lib/recurrence'
 import type { Database } from '@/types/supabase'
 
 type RecurringSchedule = Database['public']['Tables']['recurring_schedules']['Row']
@@ -11,6 +12,8 @@ type RecurringInsert = Database['public']['Tables']['recurring_schedules']['Inse
 export type RecurringWithCustomer = RecurringSchedule & {
   customers: { name: string; property_address: string } | null
 }
+
+const ID_BATCH = 100 // the most ids /api/query takes in one update
 
 export const FREQUENCY_OPTIONS = [
   { value: 'one_time', label: 'One Time' },
@@ -34,6 +37,23 @@ export function useRecurringSchedules() {
 }
 
 export type CustomerScheduleSummary = Pick<RecurringSchedule, 'id' | 'service_type' | 'frequency' | 'is_active' | 'paused_at'>
+
+/** One schedule with its customer, for the edit form. */
+export function useRecurringSchedule(id: string | undefined) {
+  return useQuery({
+    queryKey: ['recurring_schedules', 'detail', id],
+    enabled: !!id,
+    queryFn: async () => {
+      const { data, error } = await api
+        .from('recurring_schedules')
+        .select('*, customers(name, property_address)')
+        .eq('id', id!)
+        .single()
+      if (error) throw error
+      return data as RecurringWithCustomer
+    },
+  })
+}
 
 /** One customer's recurring schedules (paused ones too, so they can be resumed from the Schedules page). */
 export function useCustomerSchedules(customerId: string | undefined) {
@@ -126,6 +146,201 @@ export async function resumeSchedule(id: string) {
   if (schedule) await generateOrDefer(schedule as RecurringSchedule)
 }
 
+/** What a schedule edit can change. */
+export type ScheduleChanges = Partial<
+  Pick<
+    RecurringSchedule,
+    'service_type' | 'frequency' | 'start_date' | 'end_date' | 'preferred_time' | 'estimated_price' | 'notes' | 'customer_instructions'
+  >
+>
+
+export function useUpdateRecurringSchedule() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: ({ id, changes }: { id: string; changes: ScheduleChanges }) => updateRecurringSchedule(id, changes),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['recurring_schedules'] })
+      queryClient.invalidateQueries({ queryKey: ['jobs'] })
+    },
+  })
+}
+
+// The schedule columns that its visits carry a copy of, and the visit column each one goes to.
+const VISIT_COLUMN: Partial<Record<keyof ScheduleChanges, string>> = {
+  service_type: 'service_type',
+  preferred_time: 'scheduled_time_start',
+  estimated_price: 'estimated_price',
+  notes: 'notes',
+  customer_instructions: 'customer_instructions',
+}
+
+// A schedule value as it is compared and saved: blanks are null, a time is HH:MM (the database
+// returns HH:MM:SS), a price is a number.
+function normalised(field: keyof ScheduleChanges, value: unknown): string | number | null {
+  if (value === null || value === undefined || value === '') return null
+  if (field === 'preferred_time') return String(value).slice(0, 5)
+  if (field === 'estimated_price') return Number(value)
+  return String(value)
+}
+
+/**
+ * Saves a change to a recurring schedule and brings its visits still to come in line. Throws on
+ * failure.
+ *
+ *  - Price, time, service, notes and instructions: updates the visits still 'scheduled' from
+ *    today (Louisville), sending only the fields that changed.
+ *  - Frequency or start date: cancels the visits that are not on the new pattern (cancel_reason
+ *    'schedule_edit') and generates the pattern again from the start date. A visit already on a
+ *    date the new pattern needs is kept, not cancelled and re-created: a cancelled visit would
+ *    still hold its (schedule, date) slot and the generator would skip that date.
+ *  - End date: cancels the visits after it ('schedule_edit'); a later end date lets generation
+ *    carry on.
+ *  - Any of these three edits brings back, as scheduled and with the new values, the visits an
+ *    earlier edit cancelled ('schedule_edit') on a date the schedule now needs. Otherwise a
+ *    correction (biweekly and back to weekly, or an end date cut and then lifted) would leave
+ *    those dates without a visit for good.
+ *  - Never touched: a visit in progress, completed, cancelled for any other reason (by hand, a
+ *    skip, a pause) or deleted, one before today, one on a skip date, or one that already has an
+ *    invoice.
+ *
+ * The visits change first and the schedule row last. If a step fails, the schedule still holds the
+ * old values, so saving again finds the same changes and finishes the job.
+ */
+export async function updateRecurringSchedule(id: string, changes: ScheduleChanges): Promise<RecurringSchedule> {
+  const { data, error } = await api.from('recurring_schedules').select('*').eq('id', id).single()
+  if (error) throw error
+  if (!data) throw new Error('That schedule no longer exists.')
+  const current = data as RecurringSchedule
+
+  const saved: Record<string, string | number | null> = {}
+  for (const field of Object.keys(changes) as (keyof ScheduleChanges)[]) {
+    if (changes[field] === undefined) continue // not given (a locked form field): leave it as it is
+    const next = normalised(field, changes[field])
+    if (next !== normalised(field, current[field])) saved[field] = next
+  }
+  const changed = Object.keys(saved) as (keyof ScheduleChanges)[]
+  if (changed.length === 0) return current
+
+  const isPaused = !!current.paused_at
+  const isOneTime = current.frequency === 'one_time'
+  const patternMoves = changed.some((f) => f === 'frequency' || f === 'start_date')
+  if (patternMoves && (isOneTime || saved.frequency === 'one_time')) {
+    throw new Error("A one-time visit's date, and whether it repeats, are changed on the job itself, not on its schedule.")
+  }
+  const endMoves = !isOneTime && changed.includes('end_date')
+  if ((patternMoves || endMoves) && isPaused) {
+    throw new Error('Resume this schedule before changing how often it repeats or when it starts and ends.')
+  }
+
+  const today = todayInLouisville()
+  const merged = { ...current, ...saved, ...(patternMoves ? { last_generated_date: null } : {}) } as RecurringSchedule
+  const visitValues: Record<string, string | number | null> = {}
+  for (const f of changed) {
+    const column = VISIT_COLUMN[f]
+    if (column) visitValues[column] = saved[f]
+  }
+  const updatesVisits = Object.keys(visitValues).length > 0
+
+  if (updatesVisits || patternMoves || endMoves) {
+    // A paused schedule's visits are the ones its pause cancelled: resuming brings them back, so
+    // they must carry the new values by then.
+    const target: VisitTarget = isPaused ? { status: 'cancelled', cancel_reason: 'paused' } : { status: 'scheduled' }
+    const skips = await generatorStore.skipDates(id)
+    const visits = await futureVisits(id, today, target)
+    // Edit-cancelled visits that this edit may need back (never a pause's or Aaron's own cancel).
+    const cancelledByEdit = patternMoves || endMoves ? await futureVisits(id, today, EDIT_CANCELLED) : []
+    const invoiced = await invoicedVisits([...visits, ...cancelledByEdit].map((v) => v.id))
+    const untouchable = (v: { id: string; scheduled_date: string }) => invoiced.has(v.id) || skips.has(v.scheduled_date)
+    const editable = visits.filter((v) => !untouchable(v))
+
+    // The dates the schedule needs from today, counted from its start date and not from the old
+    // marker. A visit on one of them stays or comes back; one that is not on them goes.
+    let stale: typeof editable = []
+    let revive: typeof editable = []
+    if (patternMoves || endMoves) {
+      const needed = new Set(scheduleDatesToGenerate({ ...merged, last_generated_date: null }, skips, today, 28))
+      revive = cancelledByEdit.filter((v) => !untouchable(v) && needed.has(v.scheduled_date))
+      if (patternMoves) {
+        stale = editable.filter((v) => !needed.has(v.scheduled_date))
+      } else if (saved.end_date) {
+        // only the visits past the new end: one a rain day moved to another day is not stale
+        stale = editable.filter((v) => v.scheduled_date > String(saved.end_date))
+      }
+    }
+    if (updatesVisits) {
+      const staleIds = new Set(stale.map((v) => v.id))
+      await updateVisits(id, today, target, editable.filter((v) => !staleIds.has(v.id)).map((v) => v.id), visitValues)
+    }
+    // Cancelled with a reason, not left bare: the row keeps its (schedule, date) slot, and a later
+    // edit that needs the date again must be able to tell it from a skip or a visit cancelled by hand.
+    await updateVisits(id, today, EDIT_SCHEDULED, stale.map((v) => v.id), { status: 'cancelled', cancel_reason: 'schedule_edit' })
+    // Brought back carrying the schedule's values as they are after this edit, since the visit
+    // missed every update made while it was cancelled.
+    await updateVisits(id, today, EDIT_CANCELLED, revive.map((v) => v.id), {
+      status: 'scheduled',
+      cancel_reason: null,
+      service_type: merged.service_type,
+      scheduled_time_start: merged.preferred_time,
+      estimated_price: merged.estimated_price,
+      notes: merged.notes,
+      customer_instructions: merged.customer_instructions,
+    })
+  }
+
+  const { error: saveError } = await api
+    .from('recurring_schedules')
+    .update(patternMoves ? { ...saved, last_generated_date: null } : saved)
+    .eq('id', id)
+  if (saveError) throw saveError
+
+  // After a new frequency or start date the marker was cleared, so this generates from the next due
+  // date of the new pattern; after a later end date it carries on past the old marker. If it
+  // fails, the next My Day / Dashboard visit generates the same dates.
+  if (patternMoves || endMoves) await generateOrDefer(merged)
+  return { ...current, ...saved } as RecurringSchedule
+}
+
+type VisitTarget = { status: 'scheduled' } | { status: 'cancelled'; cancel_reason: 'paused' | 'schedule_edit' }
+const EDIT_SCHEDULED: VisitTarget = { status: 'scheduled' }
+const EDIT_CANCELLED: VisitTarget = { status: 'cancelled', cancel_reason: 'schedule_edit' }
+
+// One schedule's visits of that kind still to come (from `today`), not deleted.
+async function futureVisits(scheduleId: string, today: string, target: VisitTarget) {
+  let query = api.from('jobs').select('id, scheduled_date').eq('recurring_schedule_id', scheduleId).eq('status', target.status)
+  if ('cancel_reason' in target) query = query.eq('cancel_reason', target.cancel_reason)
+  const { data, error } = await query.gte('scheduled_date', today).is('deleted_at', null)
+  if (error) throw error
+  return (data ?? []) as { id: string; scheduled_date: string }[]
+}
+
+// Those of these visits that have an invoice (of any state).
+async function invoicedVisits(ids: string[]): Promise<Set<string>> {
+  const found = new Set<string>()
+  for (let i = 0; i < ids.length; i += ID_BATCH) {
+    const { data, error } = await api.from('invoices').select('job_id').in('job_id', ids.slice(i, i + ID_BATCH))
+    if (error) throw error
+    for (const row of (data ?? []) as { job_id: string | null }[]) if (row.job_id) found.add(row.job_id)
+  }
+  return found
+}
+
+// Updates these visits by id. Every update repeats the guards (the schedule, the status, from
+// today), so a visit that has since started, finished or been cancelled is never matched.
+async function updateVisits(scheduleId: string, today: string, target: VisitTarget, ids: string[], values: Record<string, unknown>) {
+  for (let i = 0; i < ids.length; i += ID_BATCH) {
+    let query = api
+      .from('jobs')
+      .update(values)
+      .in('id', ids.slice(i, i + ID_BATCH))
+      .eq('recurring_schedule_id', scheduleId)
+      .eq('status', target.status)
+    if ('cancel_reason' in target) query = query.eq('cancel_reason', target.cancel_reason)
+    const { error } = await query.gte('scheduled_date', today)
+    if (error) throw error
+  }
+}
+
 export function useSkipWeek(options?: MutationNetworkOptions) {
   const queryClient = useQueryClient()
 
@@ -212,7 +427,6 @@ async function cancelFutureVisits(scheduleId: string, reason?: 'paused') {
 // skipped while the schedule was paused), a deleted one, and the days the pause already covered.
 // Each update names its visits by id and only changes one still cancelled by a pause. Throws on
 // failure.
-const RESTORE_BATCH = 100 // the most ids /api/query takes in one update
 async function restorePausedVisits(scheduleId: string) {
   const { data, error } = await api
     .from('jobs')
@@ -228,11 +442,11 @@ async function restorePausedVisits(scheduleId: string) {
 
   const skips = await generatorStore.skipDates(scheduleId)
   const ids = found.filter((j) => !skips.has(j.scheduled_date)).map((j) => j.id)
-  for (let i = 0; i < ids.length; i += RESTORE_BATCH) {
+  for (let i = 0; i < ids.length; i += ID_BATCH) {
     const { error: restoreError } = await api
       .from('jobs')
       .update({ status: 'scheduled', cancel_reason: null })
-      .in('id', ids.slice(i, i + RESTORE_BATCH))
+      .in('id', ids.slice(i, i + ID_BATCH))
       .eq('status', 'cancelled')
       .eq('cancel_reason', 'paused')
     if (restoreError) throw restoreError
