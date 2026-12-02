@@ -204,6 +204,28 @@ function withReturning(stmt: string, q: Record<string, unknown>, schema: Schema,
   return `${stmt} returning ` + node.cols.map((c) => col(schema, table, c)).join(', ');
 }
 
+// A delete through /api/query must name its rows by primary key: a top-level `id eq` or `id in`
+// filter. Top-level filters are ANDed, so any other filter beside it can only narrow the set; a
+// filter that matches every row (id-less, like '%', neq, not, or) can never be what limits a delete.
+// Bulk deletes belong server-side, not in this endpoint.
+const DELETE_MAX_IDS = 100;
+
+function requireDeleteById(filters: unknown[]): void {
+  // `not`/`or` win over col/op in compileFilter, so an object carrying either is not an id filter.
+  const byId = filters.find(
+    (f) =>
+      isObject(f) &&
+      !Object.hasOwn(f, 'not') &&
+      !Object.hasOwn(f, 'or') &&
+      f.col === 'id' &&
+      (f.op === 'eq' || f.op === 'in'),
+  ) as Record<string, unknown> | undefined;
+  if (!byId) fail('DELETE_NEEDS_ID', 'delete must filter by id (id eq, or id in)');
+  if (byId!.op === 'in' && Array.isArray(byId!.value) && byId!.value.length > DELETE_MAX_IDS) {
+    fail('DELETE_TOO_MANY', `delete takes at most ${DELETE_MAX_IDS} ids at a time`);
+  }
+}
+
 function compileMutation(q: Record<string, unknown>, schema: Schema, table: string, p: Params): CompiledQuery {
   const t = tableIdent(schema, table);
   // Absent, empty arrays and head:false are tolerated so a client builder can always send them.
@@ -245,6 +267,7 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
 
   if (q.values !== undefined) fail('UNSUPPORTED', 'delete does not take values');
   if (!hasFilters) fail('MISSING_FILTER', 'delete requires at least one filter');
+  requireDeleteById(q.filters as unknown[]);
   const where = compileWhere(q.filters, schema, table, p);
   return { text: withReturning(`delete from ${t} t0${where}`, q, schema, table), values: p.values, shape: 'rows' };
 }

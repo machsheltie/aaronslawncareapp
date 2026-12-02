@@ -175,10 +175,33 @@ test('mutations without returning give data null; filters, in, count', async () 
   const ordered = await query({ table: 'customers', action: 'select', select: 'name', order: [{ col: 'name', ascending: false }], limit: 2 });
   assert.deepEqual(ordered.json.data, [{ name: 'C' }, { name: 'B' }]);
 
-  const del = await query({ table: 'customers', action: 'delete', filters: [{ col: 'name', op: 'ilike', value: 'a' }] });
+  const a = await query({ table: 'customers', action: 'select', select: 'id', filters: [{ col: 'name', op: 'eq', value: 'A' }], single: 'one' });
+  const aId = (a.json.data as { id: string }).id;
+  const del = await query({ table: 'customers', action: 'delete', filters: [{ col: 'id', op: 'eq', value: aId }] });
   assert.deepEqual(del.json, { data: null });
   const left = await query({ table: 'customers', action: 'select', count: 'exact', head: true });
   assert.equal(left.json.count, 2);
+});
+
+test('a delete with no id filter, or a filter that matches every row, is a 400 and deletes nothing', async () => {
+  const { query } = await setup();
+  await query({ table: 'customers', action: 'insert', values: [{ name: 'A' }, { name: 'B' }, { name: 'C' }] });
+  const count = async () => (await query({ table: 'customers', action: 'select', count: 'exact', head: true })).json.count;
+  assert.equal(await count(), 3);
+
+  const bodies: unknown[] = [
+    { table: 'customers', action: 'delete' },
+    { table: 'customers', action: 'delete', filters: [] },
+    { table: 'customers', action: 'delete', filters: [{ col: 'name', op: 'ilike', value: '%' }] },
+    { table: 'customers', action: 'delete', filters: [{ col: 'name', op: 'neq', value: 'zzz' }] },
+    { table: 'customers', action: 'delete', filters: [{ not: { col: 'name', op: 'eq', value: 'zzz' } }] },
+    { table: 'customers', action: 'delete', filters: [{ col: 'id', op: 'neq', value: '00000000-0000-0000-0000-000000000000' }] },
+  ];
+  for (const body of bodies) {
+    const res = await query(body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+  assert.equal(await count(), 3);
 });
 
 test('jsonb arrays store as JSON; text[] still binds as a Postgres array', async () => {

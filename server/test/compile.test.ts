@@ -292,6 +292,47 @@ test('update and delete without filters are rejected', () => {
   rejects({ table: 'jobs', action: 'delete', filters: [] }, 400, 'MISSING_FILTER');
 });
 
+test('delete is limited to rows named by primary key (id eq or in)', () => {
+  // no filter at all
+  rejects({ table: 'jobs', action: 'delete' }, 400, 'MISSING_FILTER');
+  rejects({ table: 'jobs', action: 'delete', filters: [] }, 400, 'MISSING_FILTER');
+  // filters that match every row, or many rows, but name no id
+  const unsafe: unknown[][] = [
+    [{ col: 'notes', op: 'ilike', value: '%' }],
+    [{ col: 'notes', op: 'like', value: '%' }],
+    [{ col: 'status', op: 'neq', value: 'zzz' }],
+    [{ col: 'notes', op: 'is', value: false }],
+    [{ not: { col: 'status', op: 'eq', value: 'zzz' } }],
+    [{ or: [{ col: 'id', op: 'eq', value: 'a' }, { col: 'notes', op: 'ilike', value: '%' }] }],
+    [{ not: { col: 'id', op: 'eq', value: 'a' } }],
+    [{ col: 'id', op: 'neq', value: 'a' }],
+    [{ col: 'id', op: 'gte', value: '0' }],
+    [{ col: 'id', op: 'like', value: '%' }],
+    [{ col: 'customer_id', op: 'eq', value: 'c' }],
+    // an id-looking filter that also carries not/or is compiled as the not/or, so it must not count
+    [{ col: 'id', op: 'eq', value: 'a', not: { col: 'status', op: 'eq', value: 'zzz' } }],
+    [{ col: 'id', op: 'in', value: ['a'], or: [{ col: 'notes', op: 'ilike', value: '%' }] }],
+  ];
+  for (const filters of unsafe) rejects({ table: 'jobs', action: 'delete', filters }, 400, 'DELETE_NEEDS_ID');
+});
+
+test('delete by id still compiles, extra filters may only narrow it', () => {
+  const eq = c({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'eq', value: 'a' }] });
+  assert.equal(eq.text, 'delete from "jobs" t0 where t0."id" = $1');
+  const narrowed = c({
+    table: 'jobs',
+    action: 'delete',
+    filters: [{ col: 'status', op: 'eq', value: 'scheduled' }, { col: 'id', op: 'in', value: ['a', 'b'] }],
+  });
+  assert.equal(narrowed.text, 'delete from "jobs" t0 where t0."status" = $1 and t0."id" = any($2)');
+});
+
+test('delete by id list is capped', () => {
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => 'id' + i);
+  assert.doesNotThrow(() => c({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'in', value: ids(100) }] }));
+  rejects({ table: 'jobs', action: 'delete', filters: [{ col: 'id', op: 'in', value: ids(101) }] }, 400, 'DELETE_TOO_MANY');
+});
+
 const EMBED_CUSTOMER = `(select json_build_object('name', t1."name") from "customers" t1 where t1."id" = m."customer_id") as "customers"`;
 
 test('insert with returning embeds wraps the insert in a CTE', () => {

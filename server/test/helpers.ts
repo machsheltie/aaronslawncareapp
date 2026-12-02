@@ -21,11 +21,14 @@ export function wrapPglite(pg: PGlite): Db {
   };
 }
 
+// Migrations that need the business tables; the default test db skips them.
+const BUSINESS_MIGRATIONS = new Set(['002_business.sql', '003_customer_archive.sql']);
+
 export async function createTestDb(opts: { business?: boolean } = {}): Promise<Db & { close(): Promise<void> }> {
   const pg = new PGlite();
   const db = wrapPglite(pg);
   await runMigrations(db, new URL('../migrations/', import.meta.url), (f) =>
-    Boolean(opts.business) || f !== '002_business.sql',
+    Boolean(opts.business) || !BUSINESS_MIGRATIONS.has(f),
   );
   return { ...db, close: () => pg.close() };
 }

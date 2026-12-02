@@ -9,7 +9,7 @@ const dir = new URL('../migrations/', import.meta.url);
 test('applies each migration once', async () => {
   const pg = new PGlite();
   const db = wrapPglite(pg);
-  assert.deepEqual(await runMigrations(db, dir), ['001_auth.sql', '002_business.sql']);
+  assert.deepEqual(await runMigrations(db, dir), ['001_auth.sql', '002_business.sql', '003_customer_archive.sql']);
   assert.deepEqual(await runMigrations(db, dir), []);
   await pg.close();
 });
