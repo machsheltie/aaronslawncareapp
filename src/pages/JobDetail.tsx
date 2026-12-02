@@ -302,7 +302,8 @@ export default function JobDetail() {
           job={job}
           onClose={() => setPaymentModalOpen(false)}
           onCardNow={(invoice) => setCardPaymentInvoice(invoice)}
-          onComplete={() => handleStatusChange('completed')}
+          // The modal has already marked the job completed (alc-lwo).
+          onComplete={() => setPaymentModalOpen(false)}
         />
       )}
 

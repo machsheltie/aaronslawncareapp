@@ -627,18 +627,12 @@ export default function MyDay() {
           photoFile={workflow.photoFile}
           onClose={() => setWorkflow({ step: 'photo_prompt', jobId: workflow.jobId })}
           onCardNow={(invoice) => setCardPaymentInvoice(invoice)}
+          // The modal marks the job completed itself and calls this only once that succeeded; if it
+          // fails, the modal stays open with the error (never the photo prompt) (alc-lwo).
           onComplete={() => {
-            const jobId = workflow.jobId
-            updateJob.mutate(
-              { id: jobId, status: 'completed', actual_end_time: new Date().toISOString() },
-              {
-                onSuccess: () => {
-                  setPhotoFile(null)
-                  setWorkflow({ step: 'idle' })
-                  refetch()
-                },
-              }
-            )
+            setPhotoFile(null)
+            setWorkflow({ step: 'idle' })
+            refetch()
           }}
         />
       )}

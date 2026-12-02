@@ -178,3 +178,24 @@ describe('InvoiceDetail Mark Paid and Delete when the Stripe void fails (alc-a3h
     expect(screen.queryByText('Invoice list')).not.toBeInTheDocument()
   })
 })
+
+describe('InvoiceDetail Text Invoice (alc-lwo)', () => {
+  it('asks the server for the current link even when one is stored, and texts the link it returns', async () => {
+    const user = userEvent.setup()
+    // Texted before at another total; the server voids that one and returns a new link.
+    state.invoice = invoice()
+    const NEW_LINK = 'https://invoice.stripe.com/i/in_new'
+    state.invokeReply = { status: 200, body: { success: true, invoiceId: ID, stripe_invoice_id: 'in_new', hosted_invoice_url: NEW_LINK } }
+    const clicked: string[] = []
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clicked.push(this.href)
+    })
+    renderPage()
+
+    await user.click(await screen.findByRole('button', { name: /Text Invoice/ }))
+    await waitFor(() => expect(clicked).toHaveLength(1))
+    expect(state.invoke).toEqual([{ name: 'send-invoice-sms', body: { existingInvoiceId: ID } }])
+    expect(decodeURIComponent(clicked[0])).toContain(NEW_LINK)
+    expect(decodeURIComponent(clicked[0])).not.toContain('in_texted')
+  })
+})

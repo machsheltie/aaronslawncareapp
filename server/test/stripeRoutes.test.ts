@@ -52,7 +52,17 @@ function fakeStripe() {
     voidError: null as unknown,
     // Runs inside invoices.voidInvoice before it returns: lets a test look at the row mid-flow.
     onVoid: null as null | (() => Promise<void>),
+    // The total (cents) Stripe reports for an invoice this fake did not create (e.g. 'in_prev').
+    stripeInvoiceTotal: null as number | null,
+    // Runs inside invoices.finalizeInvoice before it returns (alc-lwo).
+    onFinalize: null as null | ((id: string) => Promise<void>),
   };
+  // alc-lwo: the Stripe invoices this fake created, keyed by id, and Stripe's idempotency: the same
+  // key returns the same invoice (or invoice item) instead of creating another.
+  const created = new Map<string, { status: string; total: number }>();
+  const byKey = new Map<string, string>();
+  const itemKeys = new Set<string>();
+  let invoiceSeq = 0;
   const rec = (method: string, ...args: unknown[]) => {
     calls.push({ method, args });
     if (state.fail) throw new Error(state.fail);
@@ -93,36 +103,58 @@ function fakeStripe() {
     invoices: {
       async create(params, options) {
         rec('invoices.create', params, options);
-        return { id: 'in_test_1' };
+        const replay = byKey.get(options.idempotencyKey);
+        if (replay) return { id: replay };
+        const id = `in_test_${++invoiceSeq}`;
+        byKey.set(options.idempotencyKey, id);
+        created.set(id, { status: 'draft', total: 0 });
+        return { id };
       },
       async finalizeInvoice(id) {
         rec('invoices.finalizeInvoice', id);
-        return { id: 'in_test_1', hosted_invoice_url: HOSTED };
+        if (state.onFinalize) await state.onFinalize(id);
+        const inv = created.get(id);
+        if (inv) {
+          if (inv.status !== 'draft') throw Object.assign(new Error('This invoice is already finalized'), { code: 'invoice_unexpected_state' });
+          inv.status = 'open';
+        }
+        return { id, hosted_invoice_url: hostedUrl(id) };
       },
       async retrieve(id) {
         rec('invoices.retrieve', id);
         if (state.stripeInvoiceRetrieveError) throw state.stripeInvoiceRetrieveError;
-        return { id, status: state.stripeInvoiceStatus };
+        const inv = created.get(id);
+        if (inv) return { id, status: inv.status, total: inv.total, hosted_invoice_url: inv.status === 'draft' ? null : hostedUrl(id) };
+        return { id, status: state.stripeInvoiceStatus, total: state.stripeInvoiceTotal, hosted_invoice_url: `https://invoice.stripe.com/i/${id}` };
       },
       async voidInvoice(id) {
         rec('invoices.voidInvoice', id);
         if (state.onVoid) await state.onVoid();
         if (state.voidError) throw state.voidError;
-        state.stripeInvoiceStatus = 'void';
+        const inv = created.get(id);
+        if (inv) inv.status = 'void';
+        else state.stripeInvoiceStatus = 'void';
         return { id, status: 'void' };
       },
     },
     invoiceItems: {
-      async create(params) {
-        rec('invoiceItems.create', params);
+      async create(params, options) {
+        rec('invoiceItems.create', params, options);
+        if (options?.idempotencyKey && itemKeys.has(options.idempotencyKey)) return {};
+        if (options?.idempotencyKey) itemKeys.add(options.idempotencyKey);
+        const inv = created.get(params.invoice);
+        if (inv) inv.total += params.amount;
         return {};
       },
     },
     webhooks: real.webhooks,
   };
   const find = (method: string) => calls.filter((c) => c.method === method);
-  return { stripe, calls, state, find };
+  return { stripe, calls, state, find, created };
 }
+
+// The first invoice a fake creates has the HOSTED link the older tests expect.
+const hostedUrl = (id: string) => (id === 'in_test_1' ? HOSTED : `https://invoice.stripe.com/i/${id}`);
 
 async function listen(server: http.Server): Promise<string> {
   servers.push(server);
@@ -150,15 +182,20 @@ async function setup(
   const db = await createTestDb({ business: true });
   dbs.push(db);
   await db.query('insert into app_users (email, password_hash) values ($1, $2)', [EMAIL, await hashPassword(PASSWORD)]);
-  // The routes' view of the DB; failInvoiceUpdates makes every invoice UPDATE throw.
-  const routeDb: Db = opts.failInvoiceUpdates
-    ? {
-        async query<R>(text: string, params?: unknown[]) {
-          if (/^\s*update invoices/i.test(text)) throw new Error('connection terminated unexpectedly');
-          return db.query<R>(text, params);
-        },
+  // The routes' view of the DB; failInvoiceUpdates makes every invoice UPDATE throw, and
+  // faults.inserts / faults.updates make the next N invoice INSERTs / UPDATEs throw (alc-lwo).
+  const faults = { inserts: 0, updates: 0 };
+  const routeDb: Db = {
+    async query<R>(text: string, params?: unknown[]) {
+      if (/^\s*update invoices/i.test(text) && (opts.failInvoiceUpdates || (faults.updates > 0 && faults.updates--))) {
+        throw new Error('connection terminated unexpectedly');
       }
-    : db;
+      if (/^\s*insert into invoices/i.test(text) && faults.inserts > 0 && faults.inserts--) {
+        throw new Error('connection terminated unexpectedly');
+      }
+      return db.query<R>(text, params);
+    },
+  };
   const base = await listen(
     http.createServer(
       createApp({
@@ -213,7 +250,7 @@ async function setup(
     const payload = JSON.stringify(event);
     return webhook(payload, Stripe.webhooks.generateTestHeaderString({ payload, secret: WEBHOOK_SECRET }));
   };
-  return { db, fake, base, cookie, call, payIntent, sendInvoice, recordPayment, deleteInvoice, webhook, signedWebhook };
+  return { db, fake, faults, base, cookie, call, payIntent, sendInvoice, recordPayment, deleteInvoice, webhook, signedWebhook };
 }
 
 type TestDb = Awaited<ReturnType<typeof setup>>['db'];
@@ -525,8 +562,10 @@ test('send-invoice {invoiceId, jobData} creates the Stripe invoice and inserts t
       auto_advance: false,
       metadata: { app_invoice_id: NEW_ID },
     },
-    { idempotencyKey: NEW_ID },
+    // alc-lwo: derived from the app invoice id and the amount, so a retry reuses the Stripe invoice.
+    { idempotencyKey: `send-invoice-${NEW_ID}-6025` },
   ]);
+  assert.deepEqual(fake.find('invoiceItems.create')[0].args[1], { idempotencyKey: "send-invoice-item-in_test_1" });
   assert.deepEqual(fake.find('invoiceItems.create')[0].args[0], {
     customer: 'cus_new',
     invoice: 'in_test_1',
@@ -691,15 +730,17 @@ test('send-invoice {existingInvoiceId}: alreadyPaid, fast path, create, not foun
   const paid = await insertInvoice(db, customer, { payment_status: 'paid' });
   assert.deepEqual(await sendInvoice({ existingInvoiceId: paid }), {
     status: 200,
-    json: { error: 'Invoice already paid', alreadyPaid: true },
+    json: { error: 'Invoice already paid', alreadyPaid: true, invoiceId: paid },
   });
 
+  // An open Stripe invoice for the same total is reused: Stripe is only asked for its state (alc-lwo).
   const sent = await insertInvoice(db, customer, { stripe_invoice_id: 'in_prev', stripe_invoice_url: 'https://invoice.stripe.com/i/prev' });
+  fake.state.stripeInvoiceTotal = 4550;
   assert.deepEqual(await sendInvoice({ existingInvoiceId: sent }), {
     status: 200,
     json: { success: true, invoiceId: sent, stripe_invoice_id: 'in_prev', hosted_invoice_url: 'https://invoice.stripe.com/i/prev' },
   });
-  assert.equal(fake.calls.length, 0);
+  assert.deepEqual(fake.calls.map((c) => c.method), ['invoices.retrieve']);
 
   for (const existingInvoiceId of [NEW_ID, 'nope']) {
     assert.deepEqual(await sendInvoice({ existingInvoiceId }), { status: 404, json: { error: 'Invoice not found' } });
@@ -720,7 +761,7 @@ test('send-invoice {existingInvoiceId}: alreadyPaid, fast path, create, not foun
     auto_advance: false,
     metadata: { app_invoice_id: withJob },
   });
-  assert.match(options.idempotencyKey, new RegExp(`^${withJob}-\\d+$`));
+  assert.equal(options.idempotencyKey, `send-invoice-${withJob}-8000`);
   assert.deepEqual(fake.find('invoiceItems.create')[0].args[0], {
     customer: 'cus_new',
     invoice: 'in_test_1',
@@ -759,6 +800,201 @@ test('send-invoice errors: bad input 400, unknown customer 500, Stripe failure 5
   assert.match(text, /Missing email\./);
   assert.ok(!text.includes('PRIVATE NOTE'));
   assert.ok(!text.includes('sk_test'));
+});
+
+// ---------- send-invoice: save first, idempotent retries, resend after a total change (alc-lwo) ----------
+
+const STRIPE_INVOICE_CALLS = ['invoices.create', 'invoiceItems.create', 'invoices.finalizeInvoice'];
+const quiet = () => mock.method(console, 'error', () => {});
+
+test('send-invoice (a): the app row and its Stripe invoice id are saved before Stripe finalizes', async () => {
+  const { db, fake, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  const job = await insertJob(db, customer, 'mowing');
+  let atFinalize: Record<string, any> | undefined;
+  fake.state.onFinalize = async () => {
+    atFinalize = await invoiceRow(db, NEW_ID);
+  };
+  const res = await sendInvoice({ invoiceId: NEW_ID, jobData: { customer_id: customer, job_id: job, service_type: 'mowing', amount: 30 } });
+  assert.equal(res.status, 200);
+  assert.ok(atFinalize, 'the app row existed when Stripe finalized');
+  assert.equal(atFinalize.stripe_invoice_id, 'in_test_1');
+  assert.equal(atFinalize.payment_status, 'unpaid');
+  assert.equal((await invoiceRow(db, NEW_ID)).stripe_invoice_url, HOSTED);
+});
+
+test('send-invoice (a): a failed save of the app row means no Stripe invoice and no finalize', async () => {
+  const { db, fake, faults, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  faults.inserts = 1;
+  const logged = quiet();
+  const res = await sendInvoice({ invoiceId: NEW_ID, jobData: { customer_id: customer, service_type: 'mowing', amount: 30 } });
+  logged.mock.restore();
+  assert.equal(res.status, 500);
+  for (const m of STRIPE_INVOICE_CALLS) assert.equal(fake.find(m).length, 0, m);
+  assert.equal(await invoiceRow(db, NEW_ID), undefined);
+});
+
+test('send-invoice (a): a failed save of the Stripe invoice id means no finalize call', async () => {
+  const { db, fake, faults, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  faults.updates = 1;
+  const logged = quiet();
+  const res = await sendInvoice({ invoiceId: NEW_ID, jobData: { customer_id: customer, service_type: 'mowing', amount: 30 } });
+  logged.mock.restore();
+  assert.equal(res.status, 500);
+  assert.equal(fake.find('invoices.create').length, 1);
+  assert.equal(fake.find('invoices.finalizeInvoice').length, 0);
+  // The app row is kept (unpaid, no link), so a retry or a cash payment finds it.
+  const row = await invoiceRow(db, NEW_ID);
+  assert.equal(row.payment_status, 'unpaid');
+  assert.equal(row.stripe_invoice_id, null);
+});
+
+test('send-invoice (b): a retry after a lost reply returns the same invoice; one Stripe invoice, finalized once', async () => {
+  const { db, fake, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  const job = await insertJob(db, customer, 'mowing');
+  const body = { invoiceId: NEW_ID, jobData: { customer_id: customer, job_id: job, service_type: 'mowing', amount: 30 } };
+  const first = await sendInvoice(body);
+  const again = await sendInvoice(body);
+  assert.deepEqual(again, first);
+  assert.equal(fake.created.size, 1);
+  assert.equal(fake.find('invoices.create').length, 1);
+  assert.equal(fake.find('invoices.finalizeInvoice').length, 1);
+  assert.equal((await db.query('select 1 from invoices where job_id = $1', [job])).rows.length, 1);
+});
+
+test('send-invoice (b): a retry after the Stripe id failed to save reuses the Stripe invoice by idempotency key', async () => {
+  const { db, fake, faults, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  const body = { invoiceId: NEW_ID, jobData: { customer_id: customer, service_type: 'mowing', amount: 30 } };
+  faults.updates = 1;
+  const logged = quiet();
+  assert.equal((await sendInvoice(body)).status, 500);
+  logged.mock.restore();
+
+  const res = await sendInvoice(body);
+  assert.equal(res.status, 200);
+  assert.equal(res.json.stripe_invoice_id, 'in_test_1');
+  const keys = fake.find('invoices.create').map((c) => (c.args[1] as { idempotencyKey: string }).idempotencyKey);
+  assert.deepEqual(keys, [`send-invoice-${NEW_ID}-3000`, `send-invoice-${NEW_ID}-3000`]);
+  assert.equal(fake.created.size, 1, 'Stripe holds one invoice');
+  assert.equal(fake.created.get('in_test_1')?.total, 3000, 'with one line item');
+  assert.equal(fake.find('invoices.finalizeInvoice').length, 1);
+  assert.equal((await invoiceRow(db, NEW_ID)).stripe_invoice_id, 'in_test_1');
+});
+
+test('send-invoice (b): a retry after Stripe finalized but the link failed to save reuses the open invoice', async () => {
+  const { db, fake, faults, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  const body = { invoiceId: NEW_ID, jobData: { customer_id: customer, service_type: 'mowing', amount: 30 } };
+  fake.state.onFinalize = async () => {
+    faults.updates = 1; // the save of the hosted link, after finalize, fails
+  };
+  const logged = quiet();
+  assert.equal((await sendInvoice(body)).status, 500);
+  logged.mock.restore();
+  fake.state.onFinalize = null;
+
+  const res = await sendInvoice(body);
+  assert.deepEqual(res.json, { success: true, invoiceId: NEW_ID, stripe_invoice_id: 'in_test_1', hosted_invoice_url: HOSTED });
+  assert.equal(fake.find('invoices.create').length, 1);
+  assert.equal(fake.find('invoices.finalizeInvoice').length, 1);
+  assert.equal((await invoiceRow(db, NEW_ID)).stripe_invoice_url, HOSTED);
+});
+
+test('send-invoice (b): a new app invoice id for a job that already has an invoice returns that invoice', async () => {
+  const { db, fake, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  const job = await insertJob(db, customer, 'mowing');
+  const jobData = { customer_id: customer, job_id: job, service_type: 'mowing', amount: 30 };
+  const first = await sendInvoice({ invoiceId: NEW_ID, jobData });
+  const other = '55555555-5555-4555-8555-555555555555';
+  const second = await sendInvoice({ invoiceId: other, jobData });
+  assert.deepEqual(second, first);
+  assert.equal(await invoiceRow(db, other), undefined);
+  assert.equal(fake.created.size, 1);
+
+  // A job whose invoice was settled in cash (no Stripe invoice) gets no Stripe invoice at all.
+  const cashJob = await insertJob(db, customer, 'mowing');
+  const cash = await insertInvoice(db, customer, { job_id: cashJob, payment_status: 'paid' });
+  const paid = await sendInvoice({ invoiceId: other, jobData: { ...jobData, job_id: cashJob } });
+  assert.deepEqual(paid, { status: 200, json: { error: 'Invoice already paid', alreadyPaid: true, invoiceId: cash } });
+  assert.equal(fake.created.size, 1);
+});
+
+test('send-invoice (c): resend after the total changed voids the old Stripe invoice and creates a new one', async () => {
+  const { db, fake, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  const id = await insertInvoice(db, customer, { total: 80, stripe_invoice_id: 'in_prev', stripe_invoice_url: 'https://invoice.stripe.com/i/prev' });
+  fake.state.stripeInvoiceStatus = 'open';
+  fake.state.stripeInvoiceTotal = 4550; // texted at $45.50, since edited to $80
+
+  const res = await sendInvoice({ existingInvoiceId: id });
+  assert.equal(res.status, 200);
+  assert.deepEqual(fake.find('invoices.voidInvoice').map((c) => c.args[0]), ['in_prev']);
+  assert.equal(fake.state.stripeInvoiceStatus, 'void');
+  assert.equal(fake.find('invoices.create').length, 1);
+  assert.equal((fake.find('invoices.create')[0].args[1] as { idempotencyKey: string }).idempotencyKey, `send-invoice-${id}-8000-replaces-in_prev`);
+  assert.equal(fake.created.get('in_test_1')?.total, 8000);
+  assert.deepEqual(res.json, { success: true, invoiceId: id, stripe_invoice_id: 'in_test_1', hosted_invoice_url: HOSTED });
+  const row = await invoiceRow(db, id);
+  assert.equal(row.stripe_invoice_id, 'in_test_1');
+  assert.equal(row.stripe_invoice_url, HOSTED);
+
+  // Sent again with no change: the new invoice is reused, nothing voided or created.
+  const again = await sendInvoice({ existingInvoiceId: id });
+  assert.deepEqual(again, res);
+  assert.equal(fake.find('invoices.voidInvoice').length, 1);
+  assert.equal(fake.find('invoices.create').length, 1);
+});
+
+test('send-invoice (c): total changed but the old invoice cannot be voided or was paid: nothing new is created', async () => {
+  const { db, fake, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  const id = await insertInvoice(db, customer, { total: 80, stripe_invoice_id: 'in_prev', stripe_invoice_url: 'https://invoice.stripe.com/i/prev' });
+  fake.state.stripeInvoiceTotal = 4550;
+
+  fake.state.voidError = new Error('Stripe is down');
+  const logged = quiet();
+  const failed = await sendInvoice({ existingInvoiceId: id });
+  logged.mock.restore();
+  assert.equal(failed.status, 502);
+  assert.equal(fake.find('invoices.create').length, 0);
+  assert.equal((await invoiceRow(db, id)).stripe_invoice_id, 'in_prev');
+
+  fake.state.voidError = null;
+  fake.state.stripeInvoiceStatus = 'paid';
+  assert.deepEqual(await sendInvoice({ existingInvoiceId: id }), {
+    status: 200,
+    json: { error: 'Invoice already paid', alreadyPaid: true, invoiceId: id },
+  });
+  assert.equal(fake.find('invoices.create').length, 0);
+});
+
+test('send-invoice: an old Stripe invoice that is void or unknown to Stripe is replaced', async () => {
+  const { db, fake, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  const id = await insertInvoice(db, customer, { stripe_invoice_id: 'in_prev', stripe_invoice_url: 'https://invoice.stripe.com/i/prev' });
+  fake.state.stripeInvoiceStatus = 'void';
+  const res = await sendInvoice({ existingInvoiceId: id });
+  assert.equal(res.json.stripe_invoice_id, 'in_test_1');
+  assert.equal(fake.find('invoices.voidInvoice').length, 0);
+
+  const gone = await insertInvoice(db, customer, { stripe_invoice_id: 'in_gone', stripe_invoice_url: 'https://invoice.stripe.com/i/gone' });
+  fake.state.stripeInvoiceRetrieveError = Object.assign(new Error('No such invoice'), { code: 'resource_missing' });
+  const res2 = await sendInvoice({ existingInvoiceId: gone });
+  assert.equal(res2.json.stripe_invoice_id, 'in_test_2');
+});
+
+test('send-invoice: a deleted invoice is not found', async () => {
+  const { db, fake, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  const id = await insertInvoice(db, customer);
+  await db.query('update invoices set deleted_at = now() where id = $1', [id]);
+  assert.deepEqual(await sendInvoice({ existingInvoiceId: id }), { status: 404, json: { error: 'Invoice not found' } });
+  assert.equal(fake.calls.length, 0);
 });
 
 // ---------- webhook ----------

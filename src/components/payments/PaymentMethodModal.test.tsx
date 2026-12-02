@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { screen } from '@testing-library/react'
+import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { JobWithCustomer } from '@/hooks/useJobs'
 
@@ -14,6 +14,12 @@ vi.mock('@/hooks/useInvoices', () => ({
 }))
 vi.mock('@/hooks/usePhotos', () => ({
   useUploadPhoto: () => ({ mutateAsync: vi.fn() }),
+}))
+// The modal marks the job completed itself (alc-lwo).
+const updateJob = vi.fn()
+vi.mock('@/hooks/useJobs', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/hooks/useJobs')>()),
+  useUpdateJob: () => ({ mutateAsync: updateJob }),
 }))
 
 import PaymentMethodModal from './PaymentMethodModal'
@@ -47,9 +53,13 @@ describe('PaymentMethodModal with no customer', () => {
     expect(screen.queryByRole('button', { name: /Cash/ })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Card/ })).not.toBeInTheDocument()
 
+    updateJob.mockResolvedValue({ ...prospectVisit, status: 'completed' })
     await user.click(screen.getByRole('button', { name: 'Mark completed' }))
-    expect(onComplete).toHaveBeenCalledTimes(1)
-    expect(onClose).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1))
+    expect(updateJob).toHaveBeenCalledTimes(1)
+    expect(updateJob.mock.calls[0][0]).toMatchObject({ id: 'job-1', status: 'completed' })
+    // onClose means backing out; the parent closes the modal on onComplete
+    expect(onClose).not.toHaveBeenCalled()
     expect(createInvoice).not.toHaveBeenCalled()
     expect(createStripeInvoice).not.toHaveBeenCalled()
   })

@@ -39,11 +39,14 @@ export type StripeLike = {
       options: { idempotencyKey: string },
     ): Promise<{ id?: string }>;
     finalizeInvoice(id: string): Promise<{ id?: string; hosted_invoice_url?: string | null }>;
-    retrieve(id: string): Promise<{ id?: string; status?: string | null }>;
+    retrieve(id: string): Promise<{ id?: string; status?: string | null; total?: number | null; hosted_invoice_url?: string | null }>;
     voidInvoice(id: string): Promise<{ id?: string; status?: string | null }>;
   };
   invoiceItems: {
-    create(params: { customer: string; invoice: string; amount: number; currency: string; description: string }): Promise<unknown>;
+    create(
+      params: { customer: string; invoice: string; amount: number; currency: string; description: string },
+      options: { idempotencyKey: string },
+    ): Promise<unknown>;
   };
   webhooks: {
     constructEvent(payload: Buffer, header: string, secret: string): { type: string; data: { object: unknown } };
@@ -376,155 +379,228 @@ export function registerStripeRoutes(
     return { itemDescription: baseDescription };
   }
 
-  // Branch A: { invoiceId, jobData, photoPath? } creates the Stripe invoice and the app invoice row.
-  async function sendNewInvoice(stripe: StripeLike, input: Record<string, unknown>): Promise<Reply> {
-    const invoiceId = input.invoiceId as string;
-    const { customer_id, job_id, service_type, amount, notes, due_days = 7 } = input.jobData as JobData;
+  // ---------- alc-lwo: one job, at most one live Stripe invoice ----------
+  // The app row is saved before anything is created in Stripe, and the Stripe invoice id is saved
+  // before Stripe finalizes it (finalizing is what makes it payable). A retry (a lost reply on weak
+  // signal) finds the row and its Stripe invoice and reuses them; the Stripe calls carry
+  // idempotency keys derived from the app invoice id, so a retry after a failed save gets the same
+  // Stripe invoice back instead of a second one. A resend reuses the open Stripe invoice unless
+  // the total changed; then the old one is voided first and a new one created.
 
-    const stripeCustomerId = await ensureStripeCustomer(stripe, customer_id);
-    const baseDescription = getServiceLabels(service_type) || 'Lawn care service';
-    const { itemDescription, footerText } = await buildLineItemDescription(baseDescription, input.photoPath);
+  type AppInvoice = {
+    id: string;
+    customer_id: string;
+    total: number;
+    notes: string | null;
+    payment_status: string;
+    stripe_invoice_id: string | null;
+    stripe_invoice_url: string | null;
+    job_service_type: string | null;
+  };
 
-    // Create the invoice first (empty draft), then attach the line item to it explicitly: Stripe
-    // no longer pulls pending items into manual invoices.
-    const createdInvoice = await stripe.invoices.create(
-      {
-        customer: stripeCustomerId,
-        collection_method: 'send_invoice',
-        days_until_due: due_days,
-        auto_advance: false, // suppress Stripe dunning
-        metadata: { app_invoice_id: invoiceId },
-        ...(footerText ? { footer: footerText } : {}),
-      },
-      { idempotencyKey: invoiceId },
+  const ONE_LIVE_PER_JOB = 'invoices_one_live_per_job';
+  const INVOICE_CHANGED = 'This invoice changed while it was being sent. Please try again.';
+
+  async function findInvoice(where: string, params: unknown[]): Promise<AppInvoice | undefined> {
+    const { rows } = await db.query<AppInvoice>(
+      `select i.id, i.customer_id, i.total, i.notes, i.payment_status, i.stripe_invoice_id, i.stripe_invoice_url,
+         j.service_type as job_service_type
+       from invoices i left join jobs j on j.id = i.job_id
+       where ${where}`,
+      params,
     );
-    await stripe.invoiceItems.create({
-      customer: stripeCustomerId,
-      invoice: createdInvoice.id!,
-      amount: Math.round(amount * 100),
-      currency: 'usd',
-      description: itemDescription,
-    });
-    const finalized = await stripe.invoices.finalizeInvoice(createdInvoice.id!);
+    return rows[0];
+  }
+  const liveInvoice = (id: string) => findInvoice('i.id = $1 and i.deleted_at is null', [id]);
+  const liveInvoiceForJob = (jobId: string) => findInvoice('i.job_id = $1 and i.deleted_at is null', [jobId]);
 
+  const uniqueViolation = (err: unknown, constraint: string) =>
+    isObject(err) && err.code === '23505' && errorMessage(err).includes(constraint);
+
+  const alreadyPaid = (invoiceId: string): Reply => ({
+    status: 200,
+    json: { error: 'Invoice already paid', alreadyPaid: true, invoiceId },
+  });
+  const sent = (invoiceId: string, stripeInvoiceId: string, url: string | null | undefined): Reply => ({
+    status: 200,
+    json: { success: true, invoiceId, stripe_invoice_id: stripeInvoiceId, hosted_invoice_url: url },
+  });
+
+  // Inserts the unpaid app row. Two invoices numbered at once can collide on invoice_number; the
+  // loser takes the next number. Throws on any other failure, before anything exists in Stripe.
+  async function insertAppInvoice(invoiceId: string, job: JobData): Promise<void> {
+    const dueDays = job.due_days ?? 7;
     // Calendar dates (invoice date, due date, invoice number) are Louisville dates, not UTC dates.
     const invoiceDate = todayInLouisville(now());
-    const dueDate = addDays(invoiceDate, due_days);
-    const invoiceNumber = await getNextInvoiceNumber();
-
-    await db.query(
-      `insert into invoices (id, customer_id, job_id, invoice_number, invoice_date, due_date, subtotal, tax, total,
-         payment_status, notes, stripe_invoice_id, stripe_invoice_url)
-       values ($1, $2, $3, $4, $5, $6, $7, 0, $7, 'unpaid', $8, $9, $10)`,
-      [
-        invoiceId,
-        customer_id,
-        job_id ?? null,
-        invoiceNumber,
-        invoiceDate,
-        dueDate,
-        amount,
-        notes ?? null,
-        finalized.id ?? null,
-        finalized.hosted_invoice_url ?? null,
-      ],
-    );
-
-    return {
-      status: 200,
-      json: { success: true, invoiceId, stripe_invoice_id: finalized.id, hosted_invoice_url: finalized.hosted_invoice_url },
-    };
+    const dueDate = addDays(invoiceDate, dueDays);
+    for (let attempt = 1; ; attempt++) {
+      const invoiceNumber = await getNextInvoiceNumber();
+      try {
+        await db.query(
+          `insert into invoices (id, customer_id, job_id, invoice_number, invoice_date, due_date, subtotal, tax, total,
+             payment_status, notes)
+           values ($1, $2, $3, $4, $5, $6, $7, 0, $7, 'unpaid', $8)`,
+          [invoiceId, job.customer_id, job.job_id ?? null, invoiceNumber, invoiceDate, dueDate, job.amount, job.notes ?? null],
+        );
+        return;
+      } catch (err) {
+        if (attempt < 3 && uniqueViolation(err, 'invoices_invoice_number_key')) continue;
+        throw err;
+      }
+    }
   }
 
-  // Branch B: { existingInvoiceId } (re)sends a Stripe invoice for an existing app invoice.
-  async function sendExistingInvoice(stripe: StripeLike, existingInvoiceId: unknown): Promise<Reply> {
-    const { rows } = isUuid(existingInvoiceId)
-      ? await db.query<{
-          id: string;
-          customer_id: string;
-          total: number;
-          notes: string | null;
-          payment_status: string;
-          stripe_invoice_id: string | null;
-          stripe_invoice_url: string | null;
-          job_service_type: string | null;
-        }>(
-          `select i.id, i.customer_id, i.total, i.notes, i.payment_status, i.stripe_invoice_id, i.stripe_invoice_url,
-             j.service_type as job_service_type
-           from invoices i left join jobs j on j.id = i.job_id
-           where i.id = $1`,
-          [existingInvoiceId],
-        )
-      : { rows: [] };
-    const invoice = rows[0];
-    if (!invoice) return fail(404, 'Invoice not found');
+  // Gives the app invoice exactly one payable Stripe invoice for its current total and saves its id
+  // and link on the row.
+  async function issueStripeInvoice(
+    stripe: StripeLike,
+    invoice: AppInvoice,
+    line: { description: string; footer?: string; dueDays: number },
+    knownCustomer?: string,
+  ): Promise<Reply> {
+    const cents = Math.round(Number(invoice.total) * 100);
+    let stripeCustomer = knownCustomer;
+    const customer = async () => (stripeCustomer ??= await ensureStripeCustomer(stripe, invoice.customer_id));
+    let draftId: string | null = null; // an unfinalized Stripe invoice of ours to finish
+    let needsItem = true;
+    let replaces: string | null = null; // a Stripe invoice the new one replaces
 
-    if (invoice.payment_status === 'paid') {
-      return { status: 200, json: { error: 'Invoice already paid', alreadyPaid: true } };
+    if (invoice.stripe_invoice_id) {
+      const storedId = invoice.stripe_invoice_id;
+      let current: Awaited<ReturnType<StripeLike['invoices']['retrieve']>> | null;
+      try {
+        current = await stripe.invoices.retrieve(storedId);
+      } catch (err) {
+        if (!(isObject(err) && err.code === 'resource_missing')) throw err;
+        console.warn(`send-invoice: Stripe invoice ${storedId} unknown to Stripe (invoice ${invoice.id}); creating a new one`);
+        current = null;
+      }
+      const status = current?.status ?? null;
+      // A missing total cannot show a change, so the texted invoice is kept.
+      const sameTotal = typeof current?.total !== 'number' || current.total === cents;
+      if (status === 'paid') return alreadyPaid(invoice.id);
+      if (status && PAYABLE_STRIPE_INVOICE.has(status) && sameTotal) {
+        const url = invoice.stripe_invoice_url ?? current?.hosted_invoice_url ?? null;
+        if (!invoice.stripe_invoice_url && url) {
+          await db.query('update invoices set stripe_invoice_url = $1 where id = $2 and stripe_invoice_id = $3', [
+            url,
+            invoice.id,
+            storedId,
+          ]);
+        }
+        return sent(invoice.id, storedId, url);
+      }
+      if (status === 'draft' && (current?.total === 0 || sameTotal)) {
+        draftId = storedId;
+        needsItem = current?.total !== cents;
+      } else {
+        if (status && PAYABLE_STRIPE_INVOICE.has(status)) {
+          // The total changed since it was texted: the old link must not stay payable.
+          const voided = await voidTextedInvoice('send-invoice', invoice.id, storedId);
+          if (typeof voided === 'object') return voided;
+          if (voided === 'paid') return alreadyPaid(invoice.id);
+        }
+        replaces = storedId;
+      }
     }
 
-    // Fast path: a Stripe invoice already exists for this row; return it unchanged.
-    if (invoice.stripe_invoice_id && invoice.stripe_invoice_url) {
-      return {
-        status: 200,
-        json: {
-          success: true,
-          invoiceId: invoice.id,
-          stripe_invoice_id: invoice.stripe_invoice_id,
-          hosted_invoice_url: invoice.stripe_invoice_url,
+    let stripeInvoiceId: string;
+    if (draftId) {
+      stripeInvoiceId = draftId;
+    } else {
+      const created = await stripe.invoices.create(
+        {
+          customer: await customer(),
+          collection_method: 'send_invoice',
+          days_until_due: line.dueDays,
+          auto_advance: false, // suppress Stripe dunning
+          metadata: { app_invoice_id: invoice.id },
+          ...(line.footer ? { footer: line.footer } : {}),
         },
-      };
+        // Same app invoice, same total, same predecessor: the same Stripe invoice.
+        { idempotencyKey: `send-invoice-${invoice.id}-${cents}${replaces ? `-replaces-${replaces}` : ''}` },
+      );
+      if (!created.id) throw new Error('Stripe returned no invoice id');
+      stripeInvoiceId = created.id;
+      // Saved before finalize; the guard refuses if another send changed the row meanwhile.
+      const { rows } = await db.query(
+        `update invoices set stripe_invoice_id = $1, stripe_invoice_url = null
+         where id = $2 and stripe_invoice_id is not distinct from $3 and deleted_at is null returning id`,
+        [stripeInvoiceId, invoice.id, invoice.stripe_invoice_id],
+      );
+      if (rows.length === 0) return fail(409, INVOICE_CHANGED);
     }
 
-    const stripeCustomerId = await ensureStripeCustomer(stripe, invoice.customer_id);
+    // Create the invoice first (empty draft), then attach the line item to it explicitly: Stripe
+    // no longer pulls pending items into manual invoices. One line item per Stripe invoice.
+    if (needsItem) {
+      await stripe.invoiceItems.create(
+        { customer: await customer(), invoice: stripeInvoiceId, amount: cents, currency: 'usd', description: line.description },
+        { idempotencyKey: `send-invoice-item-${stripeInvoiceId}` },
+      );
+    }
+    const finalized = await stripe.invoices.finalizeInvoice(stripeInvoiceId);
+    const url = finalized.hosted_invoice_url ?? null;
+    await db.query('update invoices set stripe_invoice_url = $1 where id = $2 and stripe_invoice_id = $3', [
+      url,
+      invoice.id,
+      stripeInvoiceId,
+    ]);
+    return sent(invoice.id, stripeInvoiceId, url);
+  }
+
+  // Branch A: { invoiceId, jobData, photoPath? } creates the app invoice row, then its Stripe invoice.
+  // A retry with the same invoiceId, or any invoiceId for a job that already has a live invoice,
+  // continues with that invoice instead of creating another.
+  async function sendNewInvoice(stripe: StripeLike, input: Record<string, unknown>): Promise<Reply> {
+    const invoiceId = input.invoiceId;
+    if (!isUuid(invoiceId)) return fail(400, 'Invalid input: invoiceId must be a UUID');
+    const job = input.jobData as JobData;
+    const jobId = isUuid(job.job_id) ? job.job_id : null;
+
+    let invoice = (await liveInvoice(invoiceId)) ?? (jobId ? await liveInvoiceForJob(jobId) : undefined);
+    if (invoice?.payment_status === 'paid') return alreadyPaid(invoice.id);
+
+    // Before the row: an unknown customer fails here, and nothing is written.
+    const stripeCustomer = await ensureStripeCustomer(stripe, invoice?.customer_id ?? job.customer_id);
+    const baseDescription = getServiceLabels(job.service_type) || 'Lawn care service';
+    const { itemDescription, footerText } = await buildLineItemDescription(baseDescription, input.photoPath);
+
+    if (!invoice) {
+      try {
+        await insertAppInvoice(invoiceId, job);
+      } catch (err) {
+        // Another send for the same job won the race: continue with its invoice.
+        if (!(jobId && uniqueViolation(err, ONE_LIVE_PER_JOB))) throw err;
+      }
+      invoice = (await liveInvoice(invoiceId)) ?? (jobId ? await liveInvoiceForJob(jobId) : undefined);
+      if (!invoice) throw new Error('The invoice could not be saved');
+      if (invoice.payment_status === 'paid') return alreadyPaid(invoice.id);
+    }
+
+    return issueStripeInvoice(stripe, invoice, {
+      description: itemDescription,
+      footer: footerText,
+      dueDays: job.due_days ?? 7,
+    }, invoice.customer_id === job.customer_id ? stripeCustomer : undefined);
+  }
+
+  // Branch B: { existingInvoiceId } (re)sends the Stripe invoice for an existing app invoice.
+  async function sendExistingInvoice(stripe: StripeLike, existingInvoiceId: unknown): Promise<Reply> {
+    const invoice = isUuid(existingInvoiceId) ? await liveInvoice(existingInvoiceId) : undefined;
+    if (!invoice) return fail(404, 'Invoice not found');
+    if (invoice.payment_status === 'paid') return alreadyPaid(invoice.id);
 
     // Line item description: the job's service type, else the notes, else generic.
-    let baseDescription: string;
+    let description: string;
     if (invoice.job_service_type) {
-      baseDescription = getServiceLabels(invoice.job_service_type) || 'Lawn care service';
+      description = getServiceLabels(invoice.job_service_type) || 'Lawn care service';
     } else if (invoice.notes) {
-      baseDescription = invoice.notes;
+      description = invoice.notes;
     } else {
-      baseDescription = 'Lawn care service';
+      description = 'Lawn care service';
     }
-    const amount = Number(invoice.total);
-
-    const createdInvoice = await stripe.invoices.create(
-      {
-        customer: stripeCustomerId,
-        collection_method: 'send_invoice',
-        days_until_due: 7,
-        auto_advance: false,
-        metadata: { app_invoice_id: invoice.id },
-      },
-      // A fresh key per call: a failed first attempt would otherwise replay its cached error for
-      // 24h. Double-tap protection here is the UI's disabled-while-pending button.
-      { idempotencyKey: `${invoice.id}-${Date.now()}` },
-    );
-    await stripe.invoiceItems.create({
-      customer: stripeCustomerId,
-      invoice: createdInvoice.id!,
-      amount: Math.round(amount * 100),
-      currency: 'usd',
-      description: baseDescription,
-    });
-    const finalized = await stripe.invoices.finalizeInvoice(createdInvoice.id!);
-
-    await db.query('update invoices set stripe_invoice_id = $1, stripe_invoice_url = $2 where id = $3', [
-      finalized.id ?? null,
-      finalized.hosted_invoice_url ?? null,
-      invoice.id,
-    ]);
-
-    return {
-      status: 200,
-      json: {
-        success: true,
-        invoiceId: invoice.id,
-        stripe_invoice_id: finalized.id,
-        hosted_invoice_url: finalized.hosted_invoice_url,
-      },
-    };
+    return issueStripeInvoice(stripe, invoice, { description, dueDays: 7 });
   }
 
   r.add(

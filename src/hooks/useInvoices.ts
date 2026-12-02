@@ -75,6 +75,24 @@ async function getNextInvoiceNumber(): Promise<string> {
   return `${prefix}-001`
 }
 
+// The database allows one live (not deleted) invoice per job (alc-lwo, migration 007).
+const ONE_LIVE_PER_JOB = 'invoices_one_live_per_job'
+export const JOB_ALREADY_INVOICED = 'This job already has an invoice. Open it from the invoice list.'
+
+const isUniqueViolation = (error: unknown, constraint: string) =>
+  (error as { code?: unknown } | null)?.code === '23505' && String((error as Error).message).includes(constraint)
+
+async function liveInvoiceForJob(jobId: string): Promise<InvoiceWithCustomer | null> {
+  const { data, error } = await api
+    .from('invoices')
+    .select('*, customers(name, email, phone)')
+    .eq('job_id', jobId)
+    .is('deleted_at', null)
+    .limit(1)
+  if (error) throw error
+  return ((data as InvoiceWithCustomer[] | null) ?? [])[0] ?? null
+}
+
 export function useCreateInvoice() {
   const queryClient = useQueryClient()
 
@@ -86,32 +104,46 @@ export function useCreateInvoice() {
       tax?: number
       notes?: string
       due_days?: number
+      /**
+       * Finishing a job: if the job already has a live invoice (an earlier attempt whose reply was
+       * lost on weak signal), return that invoice instead of failing. Without it, a second invoice
+       * for a job is refused with JOB_ALREADY_INVOICED.
+       */
+      reuseJobInvoice?: boolean
     }) => {
-      const invoiceNumber = await getNextInvoiceNumber()
       const tax = input.tax ?? 0
       const total = input.subtotal + tax
       const invoiceDate = todayInLouisville()
       const dueDate = addDays(invoiceDate, input.due_days ?? 30)
 
-      const invoice: InvoiceInsert = {
-        customer_id: input.customer_id,
-        job_id: input.job_id || null,
-        invoice_number: invoiceNumber,
-        invoice_date: invoiceDate,
-        due_date: dueDate,
-        subtotal: input.subtotal,
-        tax,
-        total,
-        notes: input.notes || null,
-      }
+      // Two invoices numbered at the same moment collide on invoice_number; take the next one.
+      for (let attempt = 1; ; attempt++) {
+        const invoice: InvoiceInsert = {
+          customer_id: input.customer_id,
+          job_id: input.job_id || null,
+          invoice_number: await getNextInvoiceNumber(),
+          invoice_date: invoiceDate,
+          due_date: dueDate,
+          subtotal: input.subtotal,
+          tax,
+          total,
+          notes: input.notes || null,
+        }
 
-      const { data, error } = await api
-        .from('invoices')
-        .insert(invoice)
-        .select('*, customers(name, email, phone)')
-        .single()
-      if (error) throw error
-      return data as InvoiceWithCustomer
+        const { data, error } = await api
+          .from('invoices')
+          .insert(invoice)
+          .select('*, customers(name, email, phone)')
+          .single()
+        if (!error) return data as InvoiceWithCustomer
+        if (attempt < 3 && isUniqueViolation(error, 'invoices_invoice_number_key')) continue
+        if (input.job_id && isUniqueViolation(error, ONE_LIVE_PER_JOB)) {
+          const existing = input.reuseJobInvoice ? await liveInvoiceForJob(input.job_id) : null
+          if (existing) return existing
+          throw new Error(JOB_ALREADY_INVOICED)
+        }
+        throw error
+      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['invoices'] })
@@ -174,6 +206,8 @@ export type CreateStripeInvoiceResult = {
   invoiceId: string
   stripe_invoice_id: string
   hosted_invoice_url: string
+  /** The invoice (for this id, or the job's existing one) is already paid; there is nothing to text. */
+  alreadyPaid?: boolean
 }
 
 export function useCreateStripeInvoice() {

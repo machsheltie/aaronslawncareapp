@@ -39,12 +39,15 @@ export default function InvoiceDetail() {
     }
     setTextError(null)
     try {
-      let hostedUrl = invoice.stripe_invoice_url
-      if (!hostedUrl) {
-        const result = await createStripeInvoice.mutateAsync({ existingInvoiceId: invoice.id })
-        hostedUrl = result.hosted_invoice_url
-        queryClient.invalidateQueries({ queryKey: ['invoices'] })
+      // Always ask the server: it reuses the texted Stripe invoice, or voids it and makes a new
+      // one if the total changed since it was texted (alc-lwo).
+      const result = await createStripeInvoice.mutateAsync({ existingInvoiceId: invoice.id })
+      queryClient.invalidateQueries({ queryKey: ['invoices'] })
+      if (result.alreadyPaid) {
+        setTextError('This invoice is already paid.')
+        return
       }
+      const hostedUrl = result.hosted_invoice_url
       const firstName = (invoice.customers?.name ?? '').split(' ')[0] || 'there'
       const body = `Hi ${firstName}, your invoice from Aaron's Lawn Care is ready: ${hostedUrl}`
       const smsUri = `sms:${normalizeToE164(phone)}?body=${encodeURIComponent(body)}`
