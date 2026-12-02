@@ -1,27 +1,8 @@
-import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { useSeasonalMessages, useSendSeasonalMessage, SEASONAL_CATEGORIES } from '@/hooks/useSeasonalMessages'
+import { useSeasonalMessages, SEASONAL_CATEGORIES } from '@/hooks/useSeasonalMessages'
 
 export default function SeasonalReminders() {
   const { data: messages, isLoading, error } = useSeasonalMessages()
-  const sendMessage = useSendSeasonalMessage()
-  const [confirmId, setConfirmId] = useState<string | null>(null)
-
-  const handleSend = (messageId: string) => {
-    sendMessage.mutate(
-      { messageId },
-      {
-        onSuccess: (result) => {
-          setConfirmId(null)
-          alert(`Sent to ${result.sentCount} customer${result.sentCount !== 1 ? 's' : ''} with email on file.`)
-        },
-        onError: (err) => {
-          setConfirmId(null)
-          alert('Failed to send: ' + (err as Error).message)
-        },
-      }
-    )
-  }
 
   return (
     <div>
@@ -34,6 +15,11 @@ export default function SeasonalReminders() {
           + Create Template
         </Link>
       </div>
+
+      <p id="send-unavailable" className="mb-4 text-sm text-gray-600">
+        <strong className="font-semibold">Email sending isn't set up yet</strong>
+        . You can write and edit templates now; sending will be added later.
+      </p>
 
       {isLoading && (
         <div className="flex justify-center py-12">
@@ -86,30 +72,15 @@ export default function SeasonalReminders() {
                     >
                       Edit
                     </Link>
-                    {confirmId === msg.id ? (
-                      <div className="flex flex-col gap-1">
-                        <button
-                          onClick={() => handleSend(msg.id)}
-                          disabled={sendMessage.isPending}
-                          className="text-xs bg-brand-green text-white px-3 py-1 rounded font-medium hover:bg-brand-accent transition-colors disabled:opacity-50"
-                        >
-                          {sendMessage.isPending ? 'Sending...' : 'Confirm'}
-                        </button>
-                        <button
-                          onClick={() => setConfirmId(null)}
-                          className="text-xs text-gray-500 hover:text-gray-700"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        onClick={() => setConfirmId(msg.id)}
-                        className="text-xs bg-blue-100 text-blue-700 px-3 py-1 rounded font-medium hover:bg-blue-200 transition-colors"
-                      >
-                        Send
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      disabled
+                      aria-describedby="send-unavailable"
+                      title="Email sending isn't set up yet"
+                      className="text-xs bg-gray-100 text-gray-500 px-3 py-1 rounded font-medium cursor-not-allowed"
+                    >
+                      Send (not available yet)
+                    </button>
                   </div>
                 </div>
               </div>

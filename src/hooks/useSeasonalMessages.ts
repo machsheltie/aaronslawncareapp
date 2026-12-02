@@ -51,30 +51,3 @@ export function useUpdateSeasonalMessage() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['seasonal_messages'] }),
   })
 }
-
-export function useSendSeasonalMessage() {
-  return useMutation({
-    mutationFn: async ({ messageId }: { messageId: string }) => {
-      // Get the message
-      const { data: msg, error: msgError } = await api
-        .from('seasonal_messages')
-        .select('*')
-        .eq('id', messageId)
-        .single()
-      if (msgError) throw msgError
-
-      // Get all active customers with email
-      const { data: customers, error: custError } = await api
-        .from('customers')
-        .select('email, name')
-        .eq('is_active', true)
-        .not('email', 'is', null)
-      if (custError) throw custError
-
-      const emailCount = customers?.filter((c: any) => c.email).length ?? 0
-
-      // Edge function integration for actual email sending comes later
-      return { sentCount: emailCount, message: msg as SeasonalMessage }
-    },
-  })
-}
