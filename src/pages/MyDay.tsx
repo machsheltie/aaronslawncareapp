@@ -590,7 +590,7 @@ export default function MyDay() {
         <div className="bg-yellow-50 border-2 border-yellow-300 rounded-lg p-4 mb-4">
           <h3 className="font-semibold text-yellow-800 mb-2">Job Complete — Take a Photo</h3>
           <p className="text-sm text-yellow-700 mb-3">
-            Snap a photo of the completed work. An invoice will be sent to the customer automatically.
+            Snap a photo of the completed work. The photo is saved to the job once you pick how the customer pays.
           </p>
 
           {photoFile && (

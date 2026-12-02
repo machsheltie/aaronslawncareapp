@@ -168,6 +168,14 @@ describe('MyDay holds the service-worker update banner while a completion is in 
     setBusy(false)
   })
 
+  it('the photo prompt says the photo is saved to the job, not that an invoice is sent automatically', async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: 'Finished' }))
+    expect(screen.getByText(/saved to the job/i)).toBeInTheDocument()
+    expect(screen.queryByText(/sent to the customer automatically/i)).not.toBeInTheDocument()
+  })
+
   it('sets busy when the photo_prompt step opens and clears it when the workflow returns to idle', async () => {
     const user = userEvent.setup()
     renderWithProviders(<MyDay />)

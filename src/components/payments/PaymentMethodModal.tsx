@@ -23,18 +23,20 @@ type Props = {
   /** Invoked with a newly created app invoice when user chose Card Now — parent opens PaymentForm. */
   onCardNow?: (invoice: InvoiceWithCustomer) => void
   job: JobWithCustomer
-  /** Raw photo file — uploaded only on Text Invoice path (Decision 17 / AC15). */
+  /** The after photo: saved to the job once a payment method is picked, whichever one (alc-wum). */
   photoFile?: File
 }
 
 type UiState =
   | { kind: 'idle' }
-  | { kind: 'loading'; method: 'text' | 'cash' | 'check' | 'card' | 'complete' }
+  | { kind: 'loading'; method: 'text' | 'cash' | 'check' | 'card' | 'complete' | 'photo' }
   | { kind: 'text_ready'; smsUri: string; hostedUrl: string; copied: boolean }
   | { kind: 'success' }
   | { kind: 'error'; message: string }
   // The job could not be marked completed. `invoiced`: its invoice is already saved.
   | { kind: 'complete_failed'; message: string; invoiced: boolean }
+  // The job is done and paid for, but the after photo did not upload. The File is kept for Retry.
+  | { kind: 'photo_failed' }
 
 // A request that never got a reply (no signal, or the connection dropped mid-way) may still have
 // been done by the server; retrying is safe because a job keeps one invoice (alc-lwo).
@@ -63,6 +65,8 @@ export default function PaymentMethodModal({
   // reply sends the same invoice again instead of a new one.
   const textInvoiceId = useRef<string | null>(null)
   const uploadedPhotoPath = useRef<string | undefined>(undefined)
+  // What to do once the job is finished, held while the photo warning is on screen.
+  const afterFinish = useRef<(() => void) | null>(null)
 
   if (!isOpen) return null
 
@@ -87,6 +91,35 @@ export default function PaymentMethodModal({
     }, 500)
   }
 
+  // Saves the after photo to the job, once. A failure never blocks payment or completion: it
+  // returns false and the warning with a Retry is shown when the job is finished.
+  const savePhoto = async (): Promise<boolean> => {
+    if (!photoFile || uploadedPhotoPath.current) return true
+    try {
+      const uploaded = await uploadPhoto.mutateAsync({ jobId: job.id, file: photoFile, photoType: 'after' })
+      uploadedPhotoPath.current = uploaded.storage_path
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const photoPending = () => Boolean(photoFile) && !uploadedPhotoPath.current
+
+  const finish = (then?: () => void) =>
+    flashSuccessThenClose(() => {
+      then?.()
+      onComplete()
+    })
+
+  const handleRetryPhoto = async () => {
+    setState({ kind: 'loading', method: 'photo' })
+    if (await savePhoto()) finish(afterFinish.current ?? undefined)
+    else setState({ kind: 'photo_failed' })
+  }
+
+  const handleSkipPhoto = () => finish(afterFinish.current ?? undefined)
+
   // Marks the job completed, then hands back to the parent. On failure the modal stays open with
   // the error and a retry that only marks the job (the invoice is never created again).
   const completeJob = async ({ invoiced, then }: { invoiced: boolean; then?: () => void }) => {
@@ -97,10 +130,12 @@ export default function PaymentMethodModal({
       setState({ kind: 'complete_failed', invoiced, message: errorText(err, 'Could not mark the job completed.') })
       return
     }
-    flashSuccessThenClose(() => {
-      then?.()
-      onComplete()
-    })
+    if (photoPending()) {
+      afterFinish.current = then ?? null
+      setState({ kind: 'photo_failed' })
+      return
+    }
+    finish(then)
   }
 
   // The job's invoice: a new one, or the one an earlier attempt saved if its reply was lost.
@@ -129,14 +164,7 @@ export default function PaymentMethodModal({
     if (!hasPhone || !customerId) return
     setState({ kind: 'loading', method: 'text' })
     try {
-      if (photoFile && !uploadedPhotoPath.current) {
-        const uploaded = await uploadPhoto.mutateAsync({
-          jobId: job.id,
-          file: photoFile,
-          photoType: 'after',
-        })
-        uploadedPhotoPath.current = uploaded.storage_path
-      }
+      await savePhoto()
 
       textInvoiceId.current ??= crypto.randomUUID()
       const result = await createStripeInvoice.mutateAsync({
@@ -194,6 +222,7 @@ export default function PaymentMethodModal({
   const handleCashOrCheck = async (method: 'cash' | 'check') => {
     if (!customerId) return
     setState({ kind: 'loading', method })
+    await savePhoto()
     try {
       const invoice = await jobInvoice(customerId)
       // Already paid: an earlier attempt recorded it and its reply was lost.
@@ -210,6 +239,7 @@ export default function PaymentMethodModal({
   const handleCardNow = async () => {
     if (!customerId) return
     setState({ kind: 'loading', method: 'card' })
+    await savePhoto()
     let invoice: InvoiceWithCustomer
     try {
       invoice = await jobInvoice(customerId)
@@ -219,6 +249,37 @@ export default function PaymentMethodModal({
     }
     // Already paid: never open the card form for it.
     await completeJob({ invoiced: true, then: invoice.payment_status === 'paid' ? undefined : () => onCardNow?.(invoice) })
+  }
+
+  if (state.kind === 'photo_failed' || (state.kind === 'loading' && state.method === 'photo')) {
+    const retrying = state.kind === 'loading'
+    return (
+      <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 px-4">
+        <div className="bg-white rounded-lg shadow-xl p-6 w-full max-w-md">
+          <h3 className="text-lg font-semibold text-gray-800 mb-3">Job complete</h3>
+          <div role="alert" className="mb-4 bg-yellow-50 border border-yellow-300 text-yellow-800 px-3 py-2 rounded-md text-sm">
+            <p className="font-medium">Photo didn't save</p>
+            <p className="mt-1">The payment and the job are saved. The photo is still on this phone: tap Retry to save it to the job.</p>
+          </div>
+          <button
+            type="button"
+            onClick={handleRetryPhoto}
+            disabled={retrying}
+            className="w-full bg-brand-green text-white py-4 rounded-md font-semibold text-base hover:bg-brand-accent transition-colors disabled:opacity-50 mb-3"
+          >
+            {retrying ? 'Saving photo…' : 'Retry'}
+          </button>
+          <button
+            type="button"
+            onClick={handleSkipPhoto}
+            disabled={retrying}
+            className="w-full px-4 py-3 border border-gray-300 text-gray-600 rounded-md text-sm hover:bg-gray-50 transition-colors disabled:opacity-50"
+          >
+            Continue without the photo
+          </button>
+        </div>
+      </div>
+    )
   }
 
   const finishing = state.kind === 'complete_failed' || (state.kind === 'loading' && state.method === 'complete')
