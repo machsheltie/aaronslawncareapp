@@ -7,6 +7,7 @@ import { useCreateInvoice } from '@/hooks/useInvoices'
 import { useCustomers } from '@/hooks/useCustomers'
 import { useJobs, SERVICE_TYPES } from '@/hooks/useJobs'
 import { formatDate } from '@/lib/dates'
+import FormError from '@/components/common/FormError'
 
 const invoiceSchema = z.object({
   customer_id: z.string().min(1, 'Select a customer'),
@@ -28,6 +29,7 @@ export default function InvoiceForm() {
   const { data: customers } = useCustomers()
   const createInvoice = useCreateInvoice()
   const [selectedCustomer, setSelectedCustomer] = useState(prefillCustomer)
+  const [saveError, setSaveError] = useState<string | null>(null)
 
   // Show completed jobs for selected customer
   const { data: jobs } = useJobs({ customerId: selectedCustomer || undefined, status: 'completed' })
@@ -65,14 +67,26 @@ export default function InvoiceForm() {
   }
 
   const onSubmit = async (data: InvoiceFormData) => {
-    await createInvoice.mutateAsync({
-      customer_id: data.customer_id,
-      job_id: data.job_id || undefined,
-      subtotal: parseFloat(data.subtotal),
-      tax: data.tax ? parseFloat(data.tax) : 0,
-      due_days: parseInt(data.due_days || '30', 10),
-      notes: data.notes || undefined,
-    })
+    setSaveError(null)
+    try {
+      await createInvoice.mutateAsync({
+        customer_id: data.customer_id,
+        job_id: data.job_id || undefined,
+        subtotal: parseFloat(data.subtotal),
+        tax: data.tax ? parseFloat(data.tax) : 0,
+        due_days: parseInt(data.due_days || '30', 10),
+        notes: data.notes || undefined,
+      })
+    } catch (e) {
+      // 23505 is Postgres "unique violation": two invoices were created at the same moment and took one number.
+      const numberTaken = (e as { code?: string } | null)?.code === '23505'
+      setSaveError(
+        numberTaken
+          ? 'Another invoice just took that number. Press Save again and it will get the next one.'
+          : "Couldn't create the invoice. Nothing was saved, so it is safe to try again. Check your connection and press Create Invoice again.",
+      )
+      return
+    }
     navigate('/documents/invoices')
   }
 
@@ -157,6 +171,8 @@ export default function InvoiceForm() {
         <Field label="Notes" optional>
           <textarea {...register('notes')} rows={2} className={inputClass} placeholder="Thank you for your business!" />
         </Field>
+
+        <FormError message={saveError} />
 
         {/* Actions */}
         <div className="flex gap-3 pt-4">

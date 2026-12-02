@@ -30,6 +30,7 @@ class Builder implements PromiseLike<FakeResult> {
   not() { return this }
   in() { return this }
   ilike() { return this }
+  like() { return this }
   order() { return this }
   limit() { return this }
   single() { return this.run() }

@@ -1,8 +1,9 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
+import FormError from '@/components/common/FormError'
 import { useEquipmentDetail, useCreateEquipment, useUpdateEquipment, EQUIPMENT_TYPES } from '@/hooks/useEquipment'
 
 const equipmentSchema = z.object({
@@ -23,6 +24,7 @@ export default function EquipmentForm() {
   const { data: existing } = useEquipmentDetail(id)
   const createEquipment = useCreateEquipment()
   const updateEquipment = useUpdateEquipment()
+  const [saveError, setSaveError] = useState<string | null>(null)
 
   const {
     register,
@@ -59,13 +61,21 @@ export default function EquipmentForm() {
       notes: data.notes || undefined,
     }
 
-    if (isEdit && id) {
-      await updateEquipment.mutateAsync({ id, ...payload })
-      navigate(`/equipment/${id}`)
-    } else {
-      const created = await createEquipment.mutateAsync(payload)
-      navigate(`/equipment/${created.id}`)
+    setSaveError(null)
+    let destination: string
+    try {
+      if (isEdit && id) {
+        await updateEquipment.mutateAsync({ id, ...payload })
+        destination = `/equipment/${id}`
+      } else {
+        const created = await createEquipment.mutateAsync(payload)
+        destination = `/equipment/${created.id}`
+      }
+    } catch {
+      setSaveError("Couldn't save the equipment. Nothing was saved, so it is safe to try again. Check your connection and press Save again.")
+      return
     }
+    navigate(destination)
   }
 
   return (
@@ -103,6 +113,8 @@ export default function EquipmentForm() {
         <Field label="Notes" optional>
           <textarea {...register('notes')} rows={2} className={inputClass} placeholder="Serial number, location, etc." />
         </Field>
+
+        <FormError message={saveError} />
 
         <div className="flex gap-3 pt-4">
           <button

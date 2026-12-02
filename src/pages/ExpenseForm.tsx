@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { useExpenses, useCreateExpense, useUpdateExpense, useDeleteExpense, EXPENSE_CATEGORIES } from '@/hooks/useExpenses'
+import FormError from '@/components/common/FormError'
 import { api } from '@/lib/api'
 import { compressImage } from '@/lib/compressImage'
 import { safeFileExt } from '@/lib/fileExt'
@@ -31,6 +32,9 @@ export default function ExpenseForm() {
 
   const [receiptFile, setReceiptFile] = useState<File | null>(null)
   const [uploading, setUploading] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  // A receipt that already uploaded is reused when only the expense save failed, so retrying never uploads twice.
+  const uploaded = useRef<{ file: File; path: string } | null>(null)
 
   const {
     register,
@@ -59,6 +63,7 @@ export default function ExpenseForm() {
 
   const uploadReceipt = async (): Promise<string | undefined> => {
     if (!receiptFile) return undefined
+    if (uploaded.current?.file === receiptFile) return uploaded.current.path
     setUploading(true)
     try {
       const compressed = await compressImage(receiptFile)
@@ -66,6 +71,7 @@ export default function ExpenseForm() {
       const path = `receipts/${Date.now()}.${ext}`
       const { error } = await api.storage.from('receipts').upload(path, compressed)
       if (error) throw error
+      uploaded.current = { file: receiptFile, path }
       return path
     } finally {
       setUploading(false)
@@ -73,7 +79,14 @@ export default function ExpenseForm() {
   }
 
   const onSubmit = async (data: ExpenseFormData) => {
-    const receiptPath = await uploadReceipt()
+    setSaveError(null)
+    let receiptPath: string | undefined
+    try {
+      receiptPath = await uploadReceipt()
+    } catch {
+      setSaveError('The receipt could not be uploaded, so the expense was not saved. Try again, or remove the photo and save without it.')
+      return
+    }
     const payload = {
       date: data.date,
       amount: parseFloat(data.amount),
@@ -83,10 +96,15 @@ export default function ExpenseForm() {
       receipt_path: receiptPath,
     }
 
-    if (isEdit && id) {
-      await updateExpense.mutateAsync({ id, ...payload })
-    } else {
-      await createExpense.mutateAsync(payload)
+    try {
+      if (isEdit && id) {
+        await updateExpense.mutateAsync({ id, ...payload })
+      } else {
+        await createExpense.mutateAsync(payload)
+      }
+    } catch {
+      setSaveError("Couldn't save the expense. Nothing was saved, so it is safe to try again. Check your connection and press Save again.")
+      return
     }
     navigate('/expenses')
   }
@@ -162,6 +180,8 @@ export default function ExpenseForm() {
             Receipt on file: {existing.receipt_path.split('/').pop()}
           </div>
         )}
+
+        <FormError message={saveError} />
 
         <div className="flex gap-3 pt-4">
           <button

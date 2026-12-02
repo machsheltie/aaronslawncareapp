@@ -1,8 +1,9 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
+import FormError from '@/components/common/FormError'
 import { useSeasonalMessages, useCreateSeasonalMessage, useUpdateSeasonalMessage, SEASONAL_CATEGORIES } from '@/hooks/useSeasonalMessages'
 
 const messageSchema = z.object({
@@ -22,6 +23,7 @@ export default function SeasonalReminderForm() {
   const existing = isEdit ? allMessages?.find(m => m.id === id) : undefined
   const createMessage = useCreateSeasonalMessage()
   const updateMessage = useUpdateSeasonalMessage()
+  const [saveError, setSaveError] = useState<string | null>(null)
 
   const {
     register,
@@ -48,10 +50,16 @@ export default function SeasonalReminderForm() {
   }, [existing, reset])
 
   const onSubmit = async (data: MessageFormData) => {
-    if (isEdit && id) {
-      await updateMessage.mutateAsync({ id, ...data })
-    } else {
-      await createMessage.mutateAsync(data)
+    setSaveError(null)
+    try {
+      if (isEdit && id) {
+        await updateMessage.mutateAsync({ id, ...data })
+      } else {
+        await createMessage.mutateAsync(data)
+      }
+    } catch {
+      setSaveError("Couldn't save the template. Nothing was saved, so it is safe to try again. Check your connection and press Save again.")
+      return
     }
     navigate('/seasonal-reminders')
   }
@@ -99,6 +107,8 @@ export default function SeasonalReminderForm() {
             {bodyPreview && <p className="text-sm text-gray-700 whitespace-pre-wrap">{bodyPreview}</p>}
           </div>
         )}
+
+        <FormError message={saveError} />
 
         <div className="flex gap-3 pt-4">
           <button
