@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import { monthRange } from '@/lib/monthRange'
 import type { Database } from '@/types/supabase'
 
 type Expense = Database['public']['Tables']['expenses']['Row']
@@ -20,27 +21,28 @@ export const EXPENSE_CATEGORIES = [
   { value: 'other', label: 'Other' },
 ] as const
 
+export async function fetchExpenses(filters?: { category?: string; month?: string }): Promise<Expense[]> {
+  let query = api
+    .from('expenses')
+    .select('*')
+    .order('date', { ascending: false })
+
+  if (filters?.category) query = query.eq('category', filters.category)
+  if (filters?.month) {
+    // Half-open range [first of month, first of next month): short months have no 31st.
+    const { start, nextStart } = monthRange(filters.month)
+    query = query.gte('date', start).lt('date', nextStart)
+  }
+
+  const { data, error } = await query
+  if (error) throw error
+  return data as Expense[]
+}
+
 export function useExpenses(filters?: { category?: string; month?: string }) {
   return useQuery({
     queryKey: ['expenses', filters],
-    queryFn: async () => {
-      let query = api
-        .from('expenses')
-        .select('*')
-        .order('date', { ascending: false })
-
-      if (filters?.category) query = query.eq('category', filters.category)
-      if (filters?.month) {
-        // month is YYYY-MM
-        const start = `${filters.month}-01`
-        const end = `${filters.month}-31`
-        query = query.gte('date', start).lte('date', end)
-      }
-
-      const { data, error } = await query
-      if (error) throw error
-      return data as Expense[]
-    },
+    queryFn: () => fetchExpenses(filters),
   })
 }
 

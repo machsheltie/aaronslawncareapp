@@ -138,6 +138,10 @@ class QueryBuilder implements PromiseLike<QueryResult> {
   lte(col: string, value: unknown): this {
     return this.addFilter(col, 'lte', value)
   }
+
+  lt(col: string, value: unknown): this {
+    return this.addFilter(col, 'lt', value)
+  }
   like(col: string, value: unknown): this {
     return this.addFilter(col, 'like', value)
   }
