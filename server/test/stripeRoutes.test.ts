@@ -38,6 +38,7 @@ function fakeStripe() {
   const calls: Call[] = [];
   const state = {
     fail: null as string | null,
+    retrieveError: null as unknown,
     existingEmail: null as string | null,
     piTypes: ['card'],
     piStatus: 'requires_payment_method',
@@ -55,6 +56,7 @@ function fakeStripe() {
       },
       async retrieve(id) {
         rec('paymentIntents.retrieve', id);
+        if (state.retrieveError) throw state.retrieveError;
         return { status: state.piStatus, payment_method_types: state.piTypes };
       },
     },
@@ -323,6 +325,37 @@ test('create-payment-intent checks a stored intent: 409 while it is in progress,
     assert.equal((await invoiceRow(db, invoice)).stripe_payment_intent_id, 'pi_test_1', status);
   }
   assert.equal(fake.find('paymentIntents.create').length, 3);
+});
+
+test('create-payment-intent: a stored intent Stripe does not know is replaced; other retrieve errors are 500', async () => {
+  const { db, fake, payIntent } = await setup();
+  const customer = await insertCustomer(db);
+  const stale = await insertInvoice(db, customer);
+  await db.query(`update invoices set stripe_payment_intent_id = 'pi_other_mode' where id = $1`, [stale]);
+  fake.state.retrieveError = Object.assign(new Error("No such payment_intent: 'pi_other_mode'"), {
+    type: 'StripeInvalidRequestError',
+    code: 'resource_missing',
+    statusCode: 404,
+  });
+  const warned = mock.method(console, 'warn', () => {});
+  const ok = await payIntent({ invoiceId: stale });
+  warned.mock.restore();
+  assert.deepEqual(ok, { status: 200, json: { clientSecret: 'pi_test_1_secret_xyz', paymentIntentId: 'pi_test_1' } });
+  assert.equal(warned.mock.callCount(), 1);
+  assert.deepEqual(fake.find('paymentIntents.retrieve').map((c) => c.args[0]), ['pi_other_mode']);
+  assert.equal((await invoiceRow(db, stale)).stripe_payment_intent_id, 'pi_test_1');
+
+  const blocked = await insertInvoice(db, customer);
+  await db.query(`update invoices set stripe_payment_intent_id = 'pi_stored' where id = $1`, [blocked]);
+  fake.state.retrieveError = Object.assign(new Error('An error occurred with our connection to Stripe.'), {
+    type: 'StripeConnectionError',
+  });
+  const logged = mock.method(console, 'error', () => {});
+  const failed = await payIntent({ invoiceId: blocked });
+  logged.mock.restore();
+  assert.deepEqual(failed, { status: 500, json: { error: 'An error occurred with our connection to Stripe.' } });
+  assert.equal(fake.find('paymentIntents.create').length, 1);
+  assert.equal((await invoiceRow(db, blocked)).stripe_payment_intent_id, 'pi_stored');
 });
 
 test('create-payment-intent fails 500 without a client secret when the intent id cannot be stored', async () => {
@@ -618,7 +651,7 @@ test('webhook payment_intent.succeeded marks the invoice paid', async () => {
   assert.equal(row.amount_paid, 45.5);
   assert.equal(row.payment_method, 'credit_card');
 
-  const ach = await insertInvoice(db, await insertCustomer(db));
+  const ach = await insertInvoice(db, await insertCustomer(db), { total: 10 });
   await signedWebhook(piEvent('payment_intent.succeeded', ach, { payment_method_types: ['us_bank_account'], amount: 1000 }));
   const achRow = await invoiceRow(db, ach);
   assert.equal(achRow.payment_method, 'ach');
@@ -755,6 +788,64 @@ test('webhook: succeeded for an older PaymentIntent still marks the invoice paid
   assert.deepEqual(warned2.mock.calls.map((c) => c.arguments), [
     [`stripe webhook payment_intent.succeeded updated no invoice (invoice ${NEW_ID}, payment intent pi_x)`],
   ]);
+});
+
+test('webhook: a succeeded payment below the invoice total leaves it unpaid and logs one line', async () => {
+  const { db, signedWebhook } = await setup();
+  const customer = await insertCustomer(db);
+  const invoice = await insertInvoice(db, customer, { total: 45.5 });
+
+  const warned = mock.method(console, 'warn', () => {});
+  // amount_received wins over amount; 4549 < 4550.
+  await signedWebhook(piEvent('payment_intent.succeeded', invoice, { id: 'pi_short', amount: 4550, amount_received: 4549 }));
+  const short = await invoiceRow(db, invoice);
+  // No amount_received: amount is used.
+  await signedWebhook(piEvent('payment_intent.succeeded', invoice, { id: 'pi_short2', amount: 100 }));
+  warned.mock.restore();
+
+  assert.equal(short.payment_status, 'unpaid');
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_status, 'unpaid');
+  assert.equal(row.stripe_payment_status, null);
+  assert.equal(row.stripe_payment_intent_id, null);
+  assert.equal(row.paid_at, null);
+  assert.deepEqual(warned.mock.calls.map((c) => c.arguments), [
+    [`succeeded payment below invoice total (payment_intent.succeeded, invoice ${invoice}, payment intent pi_short)`],
+    [`succeeded payment below invoice total (payment_intent.succeeded, invoice ${invoice}, payment intent pi_short2)`],
+  ]);
+
+  // Exactly the total (amount_received) pays it.
+  await signedWebhook(piEvent('payment_intent.succeeded', invoice, { id: 'pi_full', amount: 4550, amount_received: 4550 }));
+  assert.equal((await invoiceRow(db, invoice)).payment_status, 'paid');
+});
+
+test('webhook: a second succeeded intent on a paid invoice is a review line; the same one re-delivered is a no-op', async () => {
+  const { db, signedWebhook } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db));
+  await signedWebhook(piEvent('payment_intent.succeeded', invoice, { id: 'pi_first' }));
+  const paid = await invoiceRow(db, invoice);
+  assert.equal(paid.payment_status, 'paid');
+  assert.equal(paid.stripe_payment_intent_id, 'pi_first');
+
+  const warned = mock.method(console, 'warn', () => {});
+  const redelivered = await signedWebhook(piEvent('payment_intent.succeeded', invoice, { id: 'pi_first' }));
+  const afterRedelivery = warned.mock.callCount();
+  const duplicate = await signedWebhook(
+    piEvent('payment_intent.succeeded', invoice, { id: 'pi_second', payment_method_types: ['us_bank_account'], amount: 9999 }),
+  );
+  warned.mock.restore();
+
+  assert.deepEqual(redelivered, { status: 200, json: { received: true } });
+  assert.equal(afterRedelivery, 0);
+  assert.deepEqual(duplicate, { status: 200, json: { received: true } });
+  assert.deepEqual(warned.mock.calls.map((c) => c.arguments), [
+    [`possible duplicate payment, review for refund (invoice ${invoice}, stored payment intent pi_first, event payment intent pi_second)`],
+  ]);
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.stripe_payment_intent_id, 'pi_first');
+  assert.equal(row.payment_method, 'credit_card');
+  assert.equal(row.amount_paid, 45.5);
+  assert.equal(row.paid_at.getTime(), paid.paid_at.getTime());
 });
 
 test('webhook: a failed DB write is 500 so Stripe retries, logged without body or secrets', async () => {

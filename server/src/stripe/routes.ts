@@ -96,7 +96,13 @@ type JobData = {
   due_days?: number;
 };
 
-type PaymentIntentObject = { id?: string; amount: number; metadata?: Metadata; payment_method_types?: string[] };
+type PaymentIntentObject = {
+  id?: string;
+  amount: number;
+  amount_received?: number;
+  metadata?: Metadata;
+  payment_method_types?: string[];
+};
 type CheckoutSessionObject = { metadata?: Metadata | null; payment_status?: string; amount_total?: number | null };
 type InvoiceObject = {
   id?: string;
@@ -152,11 +158,22 @@ export function registerStripeRoutes(
         if (invoice.payment_status === 'paid') return fail(400, 'Invoice already paid');
         // An ACH debit can sit in processing for days; a second intent would charge twice.
         if (invoice.payment_status === 'processing') return fail(409, 'A payment for this invoice is already processing');
-        // The stored intent may be further along than the webhook has told us. If Stripe cannot be
-        // asked (retrieve throws), this fails closed with a 500 rather than risk a second charge.
+        // The stored intent may be further along than the webhook has told us. If Stripe does not
+        // know the id (resource_missing: e.g. an imported id from another Stripe mode or account),
+        // it counts as no stored intent; any other retrieve failure fails closed with a 500 rather
+        // than risk a second charge.
         if (invoice.stripe_payment_intent_id) {
-          const current = await stripe.paymentIntents.retrieve(invoice.stripe_payment_intent_id);
-          if (IN_PROGRESS.has(current.status)) return fail(409, 'A payment for this invoice is already in progress');
+          let current: { status: string } | null;
+          try {
+            current = await stripe.paymentIntents.retrieve(invoice.stripe_payment_intent_id);
+          } catch (err) {
+            if (!(isObject(err) && err.code === 'resource_missing')) throw err;
+            console.warn(`create-payment-intent: stored payment intent unknown to Stripe (invoice ${invoiceId}); creating a new one`);
+            current = null;
+          }
+          if (current && IN_PROGRESS.has(current.status)) {
+            return fail(409, 'A payment for this invoice is already in progress');
+          }
         }
 
         const amount = Math.round(Number(invoice.total) * 100); // cents
@@ -451,19 +468,24 @@ export function registerStripeRoutes(
 
   // ---------- webhook ----------
 
-  // guard (processing / payment_failed): only touch the invoice when it holds no intent yet or
-  // this one, so an old or abandoned intent's events cannot change it, and never pull a paid
-  // invoice back after a late or reordered event. Checked in the UPDATE itself, not read first.
-  // Resolves to the number of rows updated.
-  type Guard = { paymentIntentId: string | null; notPaid: boolean };
+  // Guard conditions are checked in the UPDATE itself, not read first. Resolves to rows updated.
+  //   paymentIntentId: the invoice holds no intent yet or this one (an old or abandoned intent's
+  //     events cannot change it).
+  //   notPaid: never touch a paid invoice (a late or reordered event cannot pull it back).
+  //   minTotalCents: the amount collected covers the invoice total.
+  type Guard = { paymentIntentId?: string | null; notPaid?: boolean; minTotalCents?: number };
   const markInvoice = async (id: string, set: Record<string, unknown>, guard?: Guard): Promise<number> => {
     const keys = Object.keys(set);
     const params: unknown[] = [id, ...keys.map((k) => set[k])];
     let where = 'id = $1';
-    if (guard) {
+    if (guard?.paymentIntentId !== undefined) {
       params.push(guard.paymentIntentId);
       where += ` and (stripe_payment_intent_id is null or stripe_payment_intent_id = $${params.length})`;
-      if (guard.notPaid) where += ` and payment_status <> 'paid'`;
+    }
+    if (guard?.notPaid) where += ` and payment_status <> 'paid'`;
+    if (guard?.minTotalCents !== undefined) {
+      params.push(guard.minTotalCents);
+      where += ` and $${params.length} >= round(total * 100)`;
     }
     const { rows } = await db.query(
       `update invoices set ${keys.map((k, i) => `${k} = $${i + 2}`).join(', ')} where ${where} returning id`,
@@ -472,19 +494,54 @@ export function registerStripeRoutes(
     return rows.length;
   };
 
-  // succeeded is never dropped (the money was collected): it is guarded only by the invoice id
-  // and records its own intent id, even if a newer intent was stored since.
   async function onPaymentIntent(type: string, pi: PaymentIntentObject, set: Record<string, unknown>): Promise<void> {
     const invoiceId = pi.metadata?.invoiceId;
     if (!isUuid(invoiceId)) return;
     const paymentIntentId = typeof pi.id === 'string' ? pi.id : null;
-    const updated =
-      type === 'payment_intent.succeeded'
-        ? await markInvoice(invoiceId, paymentIntentId ? { ...set, stripe_payment_intent_id: paymentIntentId } : set)
-        : await markInvoice(invoiceId, set, { paymentIntentId, notPaid: true });
+    if (type === 'payment_intent.succeeded') return onPaymentSucceeded(invoiceId, paymentIntentId, pi, set);
+    const updated = await markInvoice(invoiceId, set, { paymentIntentId, notPaid: true });
     if (updated === 0) {
       console.warn(`stripe webhook ${type} updated no invoice (invoice ${invoiceId}, payment intent ${paymentIntentId})`);
     }
+  }
+
+  // A succeeded intent marks an unpaid invoice paid and records its own intent id, even if a newer
+  // intent was stored since (the money was collected), as long as it covers the invoice total.
+  // When nothing is updated, the row says why: already paid (silent for the same intent
+  // re-delivered, a review line for a second intent), or paid less than the total.
+  async function onPaymentSucceeded(
+    invoiceId: string,
+    paymentIntentId: string | null,
+    pi: PaymentIntentObject,
+    set: Record<string, unknown>,
+  ): Promise<void> {
+    const receivedCents = Number(pi.amount_received ?? pi.amount ?? 0);
+    const updated = await markInvoice(
+      invoiceId,
+      paymentIntentId ? { ...set, stripe_payment_intent_id: paymentIntentId } : set,
+      { notPaid: true, minTotalCents: receivedCents },
+    );
+    if (updated > 0) return;
+
+    const { rows } = await db.query<{ payment_status: string; stripe_payment_intent_id: string | null; total: number }>(
+      'select payment_status, stripe_payment_intent_id, total from invoices where id = $1',
+      [invoiceId],
+    );
+    const row = rows[0];
+    const type = 'payment_intent.succeeded';
+    if (row?.payment_status === 'paid') {
+      if (row.stripe_payment_intent_id !== paymentIntentId) {
+        console.warn(
+          `possible duplicate payment, review for refund (invoice ${invoiceId}, stored payment intent ${row.stripe_payment_intent_id}, event payment intent ${paymentIntentId})`,
+        );
+      }
+      return;
+    }
+    if (row && receivedCents < Math.round(Number(row.total) * 100)) {
+      console.warn(`succeeded payment below invoice total (${type}, invoice ${invoiceId}, payment intent ${paymentIntentId})`);
+      return;
+    }
+    console.warn(`stripe webhook ${type} updated no invoice (invoice ${invoiceId}, payment intent ${paymentIntentId})`);
   }
 
   async function onInvoicePaid(stripe: StripeLike, inv: InvoiceObject): Promise<void> {
