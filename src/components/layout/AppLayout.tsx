@@ -18,6 +18,16 @@ export function AppLayout() {
   const isOnline = useOnlineStatus()
   const [pendingCount, setPendingCount] = useState(0)
   const wasOffline = useRef(false)
+  const [signOutError, setSignOutError] = useState<string | null>(null)
+
+  const handleSignOut = async () => {
+    setSignOutError(null)
+    try {
+      await signOut()
+    } catch (e) {
+      setSignOutError(e instanceof Error ? e.message : 'Could not sign out.')
+    }
+  }
 
   // Check pending queue count periodically
   useEffect(() => {
@@ -47,6 +57,12 @@ export function AppLayout() {
       {!isOnline && (
         <div className="bg-orange-500 text-white py-2 text-center text-sm font-medium">
           You're offline. {pendingCount > 0 ? `${pendingCount} change${pendingCount > 1 ? 's' : ''} pending sync.` : 'Changes will sync when connection is restored.'}
+        </div>
+      )}
+
+      {signOutError && (
+        <div role="alert" className="bg-red-600 text-white py-2 text-center text-sm font-medium">
+          {signOutError}
         </div>
       )}
 
@@ -82,7 +98,7 @@ export function AppLayout() {
               {user?.email}
             </span>
             <button
-              onClick={signOut}
+              onClick={handleSignOut}
               className="text-sm bg-white/10 hover:bg-white/20 px-3 py-1 rounded transition-colors"
               style={{ borderColor: 'rgba(255,255,255,0.3)', border: '1px solid rgba(255,255,255,0.3)' }}
             >

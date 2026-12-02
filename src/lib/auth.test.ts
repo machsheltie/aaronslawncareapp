@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { api } from '@/lib/api'
-import { getSession, signIn, signOut, onAuthStateChange } from '@/lib/auth'
+import { getSession, signIn, signOut, onAuthStateChange, clearCacheOnSignOut } from '@/lib/auth'
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -92,5 +92,61 @@ describe('auth client', () => {
     onAuthStateChange(cb)()
     await signOut()
     expect(cb).not.toHaveBeenCalled()
+  })
+
+  const SIGN_OUT_MSG = 'Could not sign out. Check your connection and try again.'
+
+  it('signOut does not notify and rejects on a network failure', async () => {
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))
+    const cb = vi.fn()
+    const off = onAuthStateChange(cb)
+    await expect(signOut()).rejects.toThrow(SIGN_OUT_MSG)
+    off()
+    expect(cb).not.toHaveBeenCalled()
+  })
+
+  it('signOut does not notify and rejects on a 500', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(500, { error: { code: 'X', message: 'x' } }))
+    const cb = vi.fn()
+    const off = onAuthStateChange(cb)
+    await expect(signOut()).rejects.toThrow(SIGN_OUT_MSG)
+    off()
+    expect(cb).not.toHaveBeenCalled()
+  })
+
+  it('signOut treats 401 (session already gone) as signed out', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(401, { error: { code: 'UNAUTHENTICATED', message: 'no' } }))
+    const cb = vi.fn()
+    const off = onAuthStateChange(cb)
+    await expect(signOut()).resolves.toBeUndefined()
+    off()
+    expect(cb).toHaveBeenCalledWith(null)
+  })
+
+  it('signIn rejects a 200 without a valid user and does not notify', async () => {
+    const cb = vi.fn()
+    const off = onAuthStateChange(cb)
+    for (const body of [{}, { user: { id: 1, email: 'a@b.com' } }, { user: { id: 'u' } }]) {
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, body))
+      const { error } = await signIn('a@b.com', 'pw')
+      expect(error?.message).toBe('Unexpected response from the server.')
+    }
+    off()
+    expect(cb).not.toHaveBeenCalled()
+  })
+
+  it('clearCacheOnSignOut clears on null and not on a user; unsubscribes', async () => {
+    const client = { clear: vi.fn() }
+    const off = clearCacheOnSignOut(client)
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { user: { id: 'u1', email: 'a@b.com' } }))
+    await signIn('a@b.com', 'pw')
+    expect(client.clear).not.toHaveBeenCalled()
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { ok: true }))
+    await signOut()
+    expect(client.clear).toHaveBeenCalledTimes(1)
+    off()
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { ok: true }))
+    await signOut()
+    expect(client.clear).toHaveBeenCalledTimes(1)
   })
 })

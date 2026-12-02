@@ -37,20 +37,37 @@ export async function signIn(email: string, password: string): Promise<{ error: 
       return { error: new Error('Too many failed attempts. Try again in 15 minutes.') }
     }
     if (!res.ok) return { error: await toApiError(res) }
-    const json = await res.json()
-    notify(json.user)
+    const json = await res.json().catch(() => null)
+    const u = json?.user
+    if (!u || typeof u.id !== 'string' || typeof u.email !== 'string') {
+      return { error: new Error('Unexpected response from the server.') }
+    }
+    notify({ id: u.id, email: u.email })
     return { error: null }
   } catch (e) {
     return { error: e instanceof Error ? e : new Error(String(e)) }
   }
 }
 
+/** Signs out. Only reports logged-out once the server confirmed (ok) or the session was already gone (401). */
 export async function signOut(): Promise<void> {
+  let res: Response
   try {
-    await apiFetch('/api/auth/logout', { method: 'POST' })
-  } finally {
-    notify(null)
+    res = await apiFetch('/api/auth/logout', { method: 'POST' })
+  } catch {
+    throw new Error(SIGN_OUT_FAILED)
   }
+  if (!res.ok && res.status !== 401) throw new Error(SIGN_OUT_FAILED)
+  notify(null)
+}
+
+const SIGN_OUT_FAILED = 'Could not sign out. Check your connection and try again.'
+
+/** Clear a query cache whenever the user becomes null, so the next login never sees stale data. */
+export function clearCacheOnSignOut(client: { clear(): void }): () => void {
+  return onAuthStateChange((user) => {
+    if (!user) client.clear()
+  })
 }
 
 export function onAuthStateChange(cb: AuthListener): () => void {

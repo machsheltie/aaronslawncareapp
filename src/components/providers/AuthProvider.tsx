@@ -1,5 +1,13 @@
 import { createContext, useContext, useEffect, useState } from 'react'
-import { getSession, signIn, signOut, onAuthStateChange, type AppUser } from '@/lib/auth'
+import { useQueryClient } from '@tanstack/react-query'
+import {
+  getSession,
+  signIn,
+  signOut,
+  onAuthStateChange,
+  clearCacheOnSignOut,
+  type AppUser
+} from '@/lib/auth'
 
 interface AuthContextType {
   user: AppUser | null
@@ -13,6 +21,9 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined)
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AppUser | null>(null)
   const [loading, setLoading] = useState(true)
+  const queryClient = useQueryClient()
+
+  useEffect(() => clearCacheOnSignOut(queryClient), [queryClient])
 
   useEffect(() => {
     let active = true
