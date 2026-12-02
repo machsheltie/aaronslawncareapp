@@ -1,7 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { todayInLouisville } from '@/lib/dates'
-import { scheduleDatesToGenerate } from '@/lib/recurrence'
+import { generateJobsForSchedule as generate, type GeneratorStore } from '@/lib/generateJobs'
 import type { Database } from '@/types/supabase'
 
 type RecurringSchedule = Database['public']['Tables']['recurring_schedules']['Row']
@@ -45,7 +45,7 @@ export function useCreateRecurringSchedule() {
       if (error) throw error
 
       // Generate jobs immediately for this schedule
-      await generateJobsForSchedule(data as RecurringSchedule)
+      await generateOrDefer(data as RecurringSchedule)
 
       return data as RecurringSchedule
     },
@@ -78,7 +78,7 @@ export function usePauseSchedule() {
           .select('*')
           .eq('id', id)
           .single()
-        if (schedule) await generateJobsForSchedule(schedule as RecurringSchedule)
+        if (schedule) await generateOrDefer(schedule as RecurringSchedule)
       }
     },
     onSuccess: () => {
@@ -144,74 +144,44 @@ export function useDeleteRecurringSchedule() {
   })
 }
 
-// Generate jobs for a schedule, 4 weeks ahead
-async function generateJobsForSchedule(schedule: RecurringSchedule) {
-  if (schedule.frequency === 'one_time') {
-    // Just create a single job
-    const { data: existing } = await api
-      .from('jobs')
-      .select('id')
-      .eq('recurring_schedule_id', schedule.id)
-      .limit(1)
+// The generator's database access. Each call throws if the request fails (api returns errors
+// instead of throwing), so a failure can never look like "nothing to do".
+export const generatorStore: GeneratorStore = {
+  async skipDates(scheduleId) {
+    const { data, error } = await api.from('schedule_skips').select('skip_date').eq('recurring_schedule_id', scheduleId)
+    if (error) throw error
+    return new Set<string>((data ?? []).map((s: { skip_date: string }) => s.skip_date))
+  },
+  async hasAnyJob(scheduleId) {
+    const { data, error } = await api.from('jobs').select('id').eq('recurring_schedule_id', scheduleId).limit(1)
+    if (error) throw error
+    return (data ?? []).length > 0
+  },
+  async insertJobs(rows) {
+    // ignoreConflicts: a visit that already exists (unique schedule + date) is skipped, not an error
+    const { error } = await api.from('jobs').insert(rows, { ignoreConflicts: true })
+    if (error) throw error
+  },
+  async setMarker(scheduleId, date) {
+    const { error } = await api.from('recurring_schedules').update({ last_generated_date: date }).eq('id', scheduleId)
+    if (error) throw error
+  },
+}
 
-    if (!existing || existing.length === 0) {
-      await api.from('jobs').insert({
-        customer_id: schedule.customer_id,
-        service_type: schedule.service_type,
-        scheduled_date: schedule.start_date,
-        scheduled_time_start: schedule.preferred_time,
-        estimated_price: schedule.estimated_price,
-        notes: schedule.notes,
-        customer_instructions: schedule.customer_instructions,
-        recurring_schedule_id: schedule.id,
-      })
-    }
-    return
+// Generate jobs for a schedule, 4 weeks ahead (see lib/generateJobs.ts). Throws on failure.
+function generateJobsForSchedule(schedule: RecurringSchedule) {
+  return generate(generatorStore, schedule, todayInLouisville())
+}
+
+// Creating or resuming a schedule has already succeeded when generation runs. If generation
+// fails, the next My Day / Dashboard visit generates the missing visits, so don't report the
+// whole action as failed (the user would retry it and create a second schedule).
+async function generateOrDefer(schedule: RecurringSchedule) {
+  try {
+    await generateJobsForSchedule(schedule)
+  } catch (e) {
+    console.error('Could not generate jobs yet; will retry on the next visit', e)
   }
-
-  // Get skip dates for this schedule
-  const { data: skips } = await api
-    .from('schedule_skips')
-    .select('skip_date')
-    .eq('recurring_schedule_id', schedule.id)
-  const skipDates = new Set((skips ?? []).map((s: any) => s.skip_date))
-
-  // Dates for the next 4 weeks, as Louisville calendar dates (date-only math, DST-safe)
-  const dates = scheduleDatesToGenerate(schedule, skipDates as Set<string>, todayInLouisville(), 28)
-  const jobsToCreate = dates.map((dateStr) => ({
-    customer_id: schedule.customer_id,
-    service_type: schedule.service_type,
-    scheduled_date: dateStr,
-    scheduled_time_start: schedule.preferred_time,
-    estimated_price: schedule.estimated_price,
-    notes: schedule.notes,
-    customer_instructions: schedule.customer_instructions,
-    recurring_schedule_id: schedule.id,
-  }))
-
-  if (jobsToCreate.length === 0) return
-
-  // Check for existing jobs to avoid duplicates
-  const { data: existing } = await api
-    .from('jobs')
-    .select('scheduled_date')
-    .eq('recurring_schedule_id', schedule.id)
-    .in('scheduled_date', dates)
-    .neq('status', 'cancelled')
-
-  const existingDates = new Set((existing ?? []).map((j: any) => j.scheduled_date))
-  const newJobs = jobsToCreate.filter(j => !existingDates.has(j.scheduled_date))
-
-  if (newJobs.length > 0) {
-    await api.from('jobs').insert(newJobs)
-  }
-
-  // Update last_generated_date
-  const lastDate = dates[dates.length - 1]
-  await api
-    .from('recurring_schedules')
-    .update({ last_generated_date: lastDate })
-    .eq('id', schedule.id)
 }
 
 // Call this on app load to keep schedules populated
@@ -220,18 +190,28 @@ export function useGenerateUpcomingJobs() {
 
   return useMutation({
     mutationFn: async () => {
-      const { data: schedules } = await api
+      const { data: schedules, error } = await api
         .from('recurring_schedules')
         .select('*')
         .eq('is_active', true)
-
+      if (error) throw error
       if (!schedules) return
 
+      // One schedule failing must not stop the others; report after all have been tried.
+      const failures: unknown[] = []
       for (const schedule of schedules) {
-        await generateJobsForSchedule(schedule as RecurringSchedule)
+        try {
+          await generateJobsForSchedule(schedule as RecurringSchedule)
+        } catch (e) {
+          failures.push(e)
+        }
+      }
+      if (failures.length > 0) {
+        console.error('Job generation failed for', failures.length, 'schedule(s)', failures)
+        throw failures[0]
       }
     },
-    onSuccess: () => {
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ['jobs'] })
     },
   })

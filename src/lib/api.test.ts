@@ -108,6 +108,14 @@ describe('api query client', () => {
     expect(res).toEqual({ data: { id: 'r1', a: 1 }, error: null })
   })
 
+  it('insert(values, { ignoreConflicts }) sends onConflict ignore; plain insert does not', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { data: null }))
+    await api.from('jobs').insert([{ a: 1 }], { ignoreConflicts: true })
+    expect(lastBody()).toEqual({ table: 'jobs', action: 'insert', values: [{ a: 1 }], onConflict: 'ignore' })
+    await api.from('jobs').insert([{ a: 1 }])
+    expect(lastBody(1)).not.toHaveProperty('onConflict')
+  })
+
   it('update with select(cols) sets returning; delete uses action delete', async () => {
     fetchMock.mockResolvedValue(jsonResponse(200, { data: null }))
     await api.from('jobs').update({ x: 1 }).eq('id', '1').select('id, x')

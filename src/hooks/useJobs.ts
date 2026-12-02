@@ -186,7 +186,11 @@ export function useRainDay() {
           })
           .eq('id', job.id)
       )
-      await Promise.all(updates)
+      // The api returns errors instead of throwing; a job that could not move (e.g. the same
+      // schedule already has a visit on the new day) must not look like it did.
+      const results = await Promise.all(updates)
+      const failed = results.find((r) => r.error)
+      if (failed?.error) throw failed.error
       return { count: jobs.length }
     },
     onSuccess: () => {

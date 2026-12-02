@@ -89,6 +89,7 @@ class QueryBuilder implements PromiseLike<QueryResult> {
   private singleMode?: 'one'
   private countMode?: 'exact'
   private head?: boolean
+  private onConflict?: 'ignore'
 
   constructor(private table: string) {}
 
@@ -104,9 +105,11 @@ class QueryBuilder implements PromiseLike<QueryResult> {
     return this
   }
 
-  insert(values: object | object[]): this {
+  /** `ignoreConflicts` skips rows that hit a unique index instead of failing (on conflict do nothing). */
+  insert(values: object | object[], opts?: { ignoreConflicts?: boolean }): this {
     this.action = 'insert'
     this.values = values
+    if (opts?.ignoreConflicts) this.onConflict = 'ignore'
     return this
   }
 
@@ -185,6 +188,7 @@ class QueryBuilder implements PromiseLike<QueryResult> {
     if (this.orders.length) b.order = this.orders
     if (this.limitN !== undefined) b.limit = this.limitN
     if (this.returning !== undefined) b.returning = this.returning
+    if (this.onConflict) b.onConflict = this.onConflict
     if (this.singleMode) b.single = this.singleMode
     if (this.countMode) b.count = this.countMode
     if (this.head) b.head = true
