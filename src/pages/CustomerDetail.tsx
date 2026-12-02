@@ -1,6 +1,5 @@
 import { useState, useEffect } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
-import { api } from '@/lib/api'
 import { useCustomer, useArchiveCustomer, useUnarchiveCustomer } from '@/hooks/useCustomers'
 import { archiveConfirmText, unarchiveConfirmText } from '@/lib/customerArchive'
 import { useCustomerPhotos, useUploadCustomerPhoto, useUpdatePhotoNotes, useDeleteCustomerPhoto, getPhotoUrl, PHOTO_TYPES } from '@/hooks/usePhotos'
@@ -9,8 +8,9 @@ import type { PhotoType } from '@/hooks/usePhotos'
 import { SERVICE_TYPES, useJobs, getServiceLabels } from '@/hooks/useJobs'
 import { useCustomerServices } from '@/hooks/useCustomerServices'
 import { useCustomerComms, useAddComm, useDeleteComm } from '@/hooks/useCustomerComms'
-import { useInvoices, PAYMENT_STATUS_OPTIONS } from '@/hooks/useInvoices'
 import FollowUpForm from '@/components/FollowUpForm'
+import CustomerDocs from '@/components/CustomerDocs'
+import FormError from '@/components/common/FormError'
 import { formatDate } from '@/lib/dates'
 
 export default function CustomerDetail() {
@@ -93,11 +93,16 @@ export default function CustomerDetail() {
         </div>
       )}
 
-      {(archiveCustomer.error || unarchiveCustomer.error) && (
-        <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded mb-4 text-sm">
-          {(archiveCustomer.error ?? unarchiveCustomer.error)?.message}
-        </div>
-      )}
+      <FormError
+        className="mb-4"
+        message={
+          archiveCustomer.error
+            ? `Couldn't archive the customer: ${archiveCustomer.error.message}`
+            : unarchiveCustomer.error
+              ? `Couldn't unarchive the customer: ${unarchiveCustomer.error.message}`
+              : null
+        }
+      />
 
       {/* Tabs */}
       <div className="flex border-b border-gray-200 mb-6 overflow-x-auto">
@@ -369,98 +374,6 @@ function CommsLog({ customerId }: { customerId: string }) {
           ))}
         </div>
       )}
-    </div>
-  )
-}
-
-function CustomerDocs({ customerId }: { customerId: string }) {
-  const { data: invoices, isLoading: loadingInvoices } = useInvoices({ customerId })
-  const [quotes, setQuotes] = useState<any[]>([])
-  const [loadingQuotes, setLoadingQuotes] = useState(true)
-
-  useEffect(() => {
-    async function loadQuotes() {
-      const { data } = await api
-        .from('quotes')
-        .select('*')
-        .eq('customer_id', customerId)
-        .order('created_at', { ascending: false })
-      if (data) setQuotes(data)
-      setLoadingQuotes(false)
-    }
-    loadQuotes()
-  }, [customerId])
-
-  const isLoading = loadingInvoices || loadingQuotes
-  const hasInvoices = invoices && invoices.length > 0
-  const hasQuotes = quotes.length > 0
-
-  if (isLoading) {
-    return (
-      <div className="flex justify-center py-12">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-green" />
-      </div>
-    )
-  }
-
-  if (!hasInvoices && !hasQuotes) {
-    return (
-      <div className="text-center py-12 text-gray-500">
-        <p className="text-lg mb-1">No documents yet</p>
-        <p className="text-sm">Quotes and invoices for this customer will appear here.</p>
-      </div>
-    )
-  }
-
-  return (
-    <div className="space-y-2">
-      {/* Quotes */}
-      {quotes.map((q) => (
-        <div
-          key={q.id}
-          className="flex items-center justify-between bg-white rounded-lg border border-gray-100 p-3"
-        >
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 mb-0.5">
-              <span className="text-xs px-1.5 py-0.5 rounded bg-purple-100 text-purple-700 font-medium">Quote</span>
-              <span className="text-sm font-semibold text-gray-800">{q.quote_number}</span>
-              <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-gray-100 text-gray-600">
-                {q.status}
-              </span>
-            </div>
-            <p className="text-xs text-gray-500">
-              {formatDate(q.quote_date, { month: 'short', day: 'numeric', year: 'numeric' })}
-            </p>
-          </div>
-          <span className="text-sm font-bold text-gray-800 ml-4">${Number(q.total).toFixed(2)}</span>
-        </div>
-      ))}
-
-      {/* Invoices */}
-      {invoices?.map((inv) => {
-        const statusInfo = PAYMENT_STATUS_OPTIONS.find(s => s.value === inv.payment_status)
-        return (
-          <Link
-            key={inv.id}
-            to={`/documents/invoices/${inv.id}`}
-            className="flex items-center justify-between bg-white rounded-lg border border-gray-100 p-3 hover:shadow-sm transition-shadow"
-          >
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 mb-0.5">
-                <span className="text-xs px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 font-medium">Invoice</span>
-                <span className="text-sm font-semibold text-gray-800">{inv.invoice_number}</span>
-                <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${statusInfo?.color ?? ''}`}>
-                  {statusInfo?.label ?? inv.payment_status}
-                </span>
-              </div>
-              <p className="text-xs text-gray-500">
-                {formatDate(inv.invoice_date, { month: 'short', day: 'numeric', year: 'numeric' })}
-              </p>
-            </div>
-            <span className="text-sm font-bold text-gray-800 ml-4">${Number(inv.total).toFixed(2)}</span>
-          </Link>
-        )
-      })}
     </div>
   )
 }

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useCustomers, useArchiveCustomer, useUnarchiveCustomer } from '@/hooks/useCustomers'
+import FormError from '@/components/common/FormError'
 import { archiveConfirmText, unarchiveConfirmText } from '@/lib/customerArchive'
 
 export default function Customers() {
@@ -55,11 +56,16 @@ export default function Customers() {
         Show archived customers
       </label>
 
-      {(archiveCustomer.error || unarchiveCustomer.error) && (
-        <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded mb-4">
-          {(archiveCustomer.error ?? unarchiveCustomer.error)?.message}
-        </div>
-      )}
+      <FormError
+        className="mb-4"
+        message={
+          archiveCustomer.error
+            ? `Couldn't archive the customer: ${archiveCustomer.error.message}`
+            : unarchiveCustomer.error
+              ? `Couldn't unarchive the customer: ${unarchiveCustomer.error.message}`
+              : null
+        }
+      />
 
       {/* Loading */}
       {isLoading && (

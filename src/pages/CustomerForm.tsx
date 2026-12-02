@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useEffect, useRef, useState } from 'react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
-import { useCustomer, useCreateCustomer, useUpdateCustomer } from '@/hooks/useCustomers'
+import { useCustomer, useCreateCustomer, useUpdateCustomer, findDuplicateCustomers } from '@/hooks/useCustomers'
 import { useCustomerServices, useAddCustomerService, useDeleteCustomerService } from '@/hooks/useCustomerServices'
 import { SERVICE_TYPES } from '@/hooks/useJobs'
+import FormError from '@/components/common/FormError'
+import type { Database } from '@/types/supabase'
 
 const customerSchema = z.object({
   name: z.string().min(1, 'Name is required'),
@@ -19,13 +21,18 @@ const customerSchema = z.object({
   notes: z.string().optional(),
 })
 
+type Customer = Database['public']['Tables']['customers']['Row']
 type CustomerFormData = z.infer<typeof customerSchema>
 
 type PendingService = {
   service_type: string
   frequency: string
   service_day: string
+  /** true once this service is on the server, so a retry skips it */
+  saved?: boolean
 }
+
+const errorText = (e: unknown) => (e instanceof Error && e.message ? e.message : 'Unknown error')
 
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 const FREQUENCIES = [
@@ -101,39 +108,90 @@ export default function CustomerForm() {
     }
   }
 
-  const onSubmit = async (data: CustomerFormData) => {
+  // Once the customer row exists (created here, or opened for editing) every later save targets that id,
+  // so saving again after a partial failure never creates a second customer.
+  const [savedId, setSavedId] = useState<string | null>(null)
+  const lastSavedPayload = useRef<string | null>(null)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [needsRetry, setNeedsRetry] = useState(false)
+  const [duplicates, setDuplicates] = useState<Customer[]>([])
+
+  const save = async (data: CustomerFormData, skipDuplicateCheck: boolean) => {
+    setSaveError(null)
+    setDuplicates([])
     const payload = {
       ...data,
       email: data.email || null,
       notes: data.notes || null,
     }
+    const payloadKey = JSON.stringify(payload)
+    let customerId = isEditing ? (id as string) : savedId
 
-    if (isEditing && id) {
-      await updateCustomer.mutateAsync({ id, ...payload })
-      // Save any new pending services
-      for (const svc of pendingServices) {
-        await addService.mutateAsync({
-          customer_id: id,
-          service_type: svc.service_type,
-          frequency: svc.frequency,
-          service_day: svc.service_day || null,
-        })
+    if (!customerId) {
+      if (!skipDuplicateCheck) {
+        const found = await findDuplicateCustomers(payload)
+        if (found.length > 0) {
+          setDuplicates(found)
+          return
+        }
       }
-      navigate(`/customers/${id}`)
-    } else {
-      const created = await createCustomer.mutateAsync(payload)
-      // Save all pending services for the new customer
-      for (const svc of pendingServices) {
-        await addService.mutateAsync({
-          customer_id: created.id,
-          service_type: svc.service_type,
-          frequency: svc.frequency,
-          service_day: svc.service_day || null,
-        })
+      try {
+        const created = await createCustomer.mutateAsync(payload)
+        customerId = created.id
+      } catch (e) {
+        setSaveError(`Couldn't save the customer: ${errorText(e)}. Nothing was saved, so it is safe to try again.`)
+        return
       }
-      navigate('/customers')
+      setSavedId(customerId)
+      lastSavedPayload.current = payloadKey
+    } else if (lastSavedPayload.current !== payloadKey) {
+      try {
+        await updateCustomer.mutateAsync({ id: customerId, ...payload })
+      } catch (e) {
+        setSaveError(
+          isEditing
+            ? `Couldn't save your changes: ${errorText(e)}`
+            : `The customer was saved, but your latest edits were not: ${errorText(e)}`,
+        )
+        setNeedsRetry(!isEditing)
+        return
+      }
+      lastSavedPayload.current = payloadKey
     }
+
+    // Add only the services that are not on the server yet.
+    const next = [...pendingServices]
+    let failed = 0
+    let firstError = ''
+    for (let i = 0; i < next.length; i++) {
+      if (next[i].saved) continue
+      try {
+        await addService.mutateAsync({
+          customer_id: customerId,
+          service_type: next[i].service_type,
+          frequency: next[i].frequency,
+          service_day: next[i].service_day || null,
+        })
+        next[i] = { ...next[i], saved: true }
+      } catch (e) {
+        failed++
+        firstError ||= errorText(e)
+      }
+    }
+    setPendingServices(next)
+    if (failed > 0) {
+      setNeedsRetry(true)
+      setSaveError(
+        `${isEditing ? 'Changes saved' : 'Customer saved'}, but ${failed} service${failed === 1 ? ' was' : 's were'} not saved (${firstError}). ` +
+          `Press Save Again to retry ${failed === 1 ? 'it' : 'them'}.`,
+      )
+      return
+    }
+    navigate(isEditing ? `/customers/${customerId}` : '/customers')
   }
+
+  const onSubmit = (data: CustomerFormData) => save(data, false)
+  const createAnyway = handleSubmit((data) => save(data, true))
 
   if (isEditing && loadingCustomer) {
     return (
@@ -261,15 +319,22 @@ export default function CustomerForm() {
                           <span className="text-gray-600">{svc.service_day}</span>
                         </>
                       )}
-                      <span className="text-xs text-blue-500 ml-2">(new)</span>
+                      {svc.saved ? (
+                        <span className="text-xs text-green-700 ml-2">(saved)</span>
+                      ) : (
+                        <span className="text-xs text-blue-500 ml-2">(new)</span>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => removePendingService(i)}
-                      className="text-red-400 hover:text-red-600 text-lg leading-none ml-2"
-                    >
-                      &times;
-                    </button>
+                    {!svc.saved && (
+                      <button
+                        type="button"
+                        onClick={() => removePendingService(i)}
+                        aria-label={`Remove ${typeLabel}`}
+                        className="text-red-400 hover:text-red-600 text-lg leading-none ml-2"
+                      >
+                        &times;
+                      </button>
+                    )}
                   </div>
                 )
               })}
@@ -323,6 +388,38 @@ export default function CustomerForm() {
           <textarea {...register('notes')} rows={3} className={inputClass} placeholder="Any special instructions..." />
         </Field>
 
+        {duplicates.length > 0 && (
+          <div role="alert" className="rounded border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            <p className="font-medium">
+              {duplicates.length === 1
+                ? 'This looks like a customer you already have:'
+                : 'These look like customers you already have:'}
+            </p>
+            <ul className="mt-2 space-y-2">
+              {duplicates.map((d) => (
+                <li key={d.id} className="flex items-center justify-between gap-3">
+                  <span>
+                    <strong>{d.name}</strong>, {d.property_address}, {d.phone}
+                  </span>
+                  <Link to={`/customers/${d.id}`} className="shrink-0 font-medium text-brand-green underline">
+                    Open existing
+                  </Link>
+                </li>
+              ))}
+            </ul>
+            <button
+              type="button"
+              onClick={() => createAnyway()}
+              className="mt-3 rounded-md border border-amber-400 bg-white px-3 py-1.5 font-medium text-amber-900 hover:bg-amber-100"
+            >
+              Create anyway
+            </button>
+          </div>
+        )}
+
+        <FormError message={saveError} />
+        <FormError message={deleteService.error ? `Couldn't remove that service: ${errorText(deleteService.error)}` : null} />
+
         {/* Actions */}
         <div className="flex gap-3 pt-4">
           <button
@@ -330,7 +427,7 @@ export default function CustomerForm() {
             disabled={isSubmitting}
             className="flex-1 bg-brand-green text-white py-2 px-4 rounded-md font-medium hover:bg-brand-accent transition-colors disabled:opacity-50"
           >
-            {isSubmitting ? 'Saving...' : isEditing ? 'Update Customer' : 'Add Customer'}
+            {isSubmitting ? 'Saving...' : needsRetry ? 'Save Again' : isEditing ? 'Update Customer' : 'Add Customer'}
           </button>
           <button
             type="button"

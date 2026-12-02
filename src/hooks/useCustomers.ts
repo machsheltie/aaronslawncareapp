@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api, type OrFilter } from '@/lib/api'
 import { archiveValues, unarchiveValues } from '@/lib/customerArchive'
+import { duplicateCandidateFilters, isLikelyDuplicate, type DuplicateProbe } from '@/lib/customerDuplicates'
 import type { Database } from '@/types/supabase'
 
 /** ilike filters over name, phone and address; `\`, `%` and `_` are escaped so they match literally. */
@@ -26,6 +27,18 @@ export async function fetchCustomers(search?: string, archived = false): Promise
   const { data, error } = await query
   if (error) throw error
   return data as Customer[]
+}
+
+/**
+ * Active (not archived) customers that look like the one being entered: same phone digits, or same name
+ * and address. A failed lookup returns [] because a warning must never stop someone adding a customer.
+ */
+export async function findDuplicateCustomers(probe: DuplicateProbe): Promise<Customer[]> {
+  const filters = duplicateCandidateFilters(probe)
+  if (filters.length === 0) return []
+  const { data, error } = await api.from('customers').select('*').is('archived_at', null).or(filters)
+  if (error || !Array.isArray(data)) return []
+  return (data as Customer[]).filter((c) => isLikelyDuplicate(probe, c))
 }
 
 export function useCustomers(search?: string, opts?: { archived?: boolean }) {
