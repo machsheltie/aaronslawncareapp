@@ -25,7 +25,7 @@ export default function Schedules() {
       return
     }
     const reason = prompt(
-      `Pause ${name}? Their upcoming scheduled visits will be cancelled until you resume.
+      `Pause ${name}? Their upcoming scheduled visits will be cancelled. Resuming schedules new visits after those.
 
 Reason (optional):`,
     )

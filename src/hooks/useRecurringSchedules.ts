@@ -98,8 +98,9 @@ export function usePauseSchedule() {
         .eq('id', id)
       if (error) throw error
 
-      // Resuming: bring back the visits the pause cancelled, then generate the ones still to come.
-      await restorePausedVisits(id)
+      // Resuming: generate the visits still to come. Visits the pause cancelled stay cancelled (no
+      // column marks them apart from ones cancelled by hand), so the generator, which never
+      // re-creates a cancelled visit, only fills in dates after the last generated one.
       const { data: schedule } = await api
         .from('recurring_schedules')
         .select('*')
@@ -187,33 +188,6 @@ async function cancelFutureVisits(scheduleId: string) {
     .eq('recurring_schedule_id', scheduleId)
     .eq('status', 'scheduled')
     .gte('scheduled_date', todayInLouisville())
-  if (error) throw error
-}
-
-// Resuming a schedule: the generator never re-creates a cancelled visit, so put back the ones the
-// pause cancelled. A future cancelled visit with no skip date was cancelled by the pause (a skip,
-// from Skip Week or cancelling a recurring visit, always leaves a skip date). Throws on failure.
-async function restorePausedVisits(scheduleId: string) {
-  const { data: cancelled, error: findError } = await api
-    .from('jobs')
-    .select('id, scheduled_date')
-    .eq('recurring_schedule_id', scheduleId)
-    .eq('status', 'cancelled')
-    .gte('scheduled_date', todayInLouisville())
-    .is('deleted_at', null)
-  if (findError) throw findError
-
-  const skipped = await generatorStore.skipDates(scheduleId)
-  const ids = ((cancelled ?? []) as { id: string; scheduled_date: string }[])
-    .filter((j) => !skipped.has(j.scheduled_date))
-    .map((j) => j.id)
-  if (ids.length === 0) return
-
-  const { error } = await api
-    .from('jobs')
-    .update({ status: 'scheduled' })
-    .in('id', ids)
-    .eq('status', 'cancelled')
   if (error) throw error
 }
 
