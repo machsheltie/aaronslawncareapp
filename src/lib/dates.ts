@@ -120,7 +120,10 @@ export function formatDate(
   locale = 'en-US',
 ): string {
   if (!ymd) return '—'
-  const date = toNoonUtc(ymd.slice(0, 10))
+  const datePart = ymd.slice(0, 10)
+  // Display must never crash a page: a malformed value is shown as it came.
+  if (!isValidYmd(datePart)) return String(ymd)
+  const date = toNoonUtc(datePart)
   return date.toLocaleDateString(locale, { ...(options ?? {}), timeZone: 'UTC' })
 }
 
@@ -129,5 +132,6 @@ export function formatMonth(
   month: string,
   options: Intl.DateTimeFormatOptions = { year: 'numeric', month: 'short' },
 ): string {
+  if (!isValidYmd(`${month}-01`)) return String(month)
   return formatDate(`${month}-01`, options)
 }

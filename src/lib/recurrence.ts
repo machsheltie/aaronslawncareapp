@@ -18,11 +18,21 @@ export function nthOccurrence(startDate: string, frequency: RecurrenceFrequency,
 }
 
 /**
- * Dates a recurring schedule should have jobs on, from `today` up to `lookaheadDays` out, in
- * order. Skip dates and dates past the end date are left out. All values are 'YYYY-MM-DD'.
+ * Dates a recurring schedule should get new jobs on, in order, up to `lookaheadDays` after
+ * `today`. All values are 'YYYY-MM-DD'.
+ *
+ * Only dates AFTER `last_generated_date` are returned (from the start date when the schedule has
+ * never generated). A job that was later moved (Rain Day, reschedule) or cancelled is therefore
+ * not re-created on its old date. Dates before `today`, skip dates and dates past the end date
+ * are left out.
  */
 export function scheduleDatesToGenerate(
-  schedule: { start_date: string; frequency: RecurrenceFrequency; end_date?: string | null },
+  schedule: {
+    start_date: string
+    frequency: RecurrenceFrequency
+    end_date?: string | null
+    last_generated_date?: string | null
+  },
   skipDates: ReadonlySet<string>,
   today: string,
   lookaheadDays = 28,
@@ -37,6 +47,7 @@ export function scheduleDatesToGenerate(
     if (date > horizon) break
     if (schedule.end_date && date > schedule.end_date) break
     if (date < today) continue
+    if (schedule.last_generated_date && date <= schedule.last_generated_date) continue
     if (!skipDates.has(date)) dates.push(date)
   }
   return dates

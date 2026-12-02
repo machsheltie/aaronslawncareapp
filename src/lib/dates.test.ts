@@ -5,6 +5,7 @@ import {
   addDays,
   addMonths,
   formatDate,
+  formatMonth,
   currentMonthInLouisville,
   firstOfMonthsAgo,
   startOfLouisvilleDay,
@@ -132,6 +133,15 @@ describe('formatDate (date-only display)', () => {
 
   it('tolerates a full timestamp string by using its date part', () => {
     expect(formatDate('2026-06-03T00:00:00.000Z', { month: 'short', day: 'numeric' })).toBe('Jun 3')
+  })
+
+  it('does not throw on a malformed date: it shows the value as it came', () => {
+    expect(formatDate('not-a-date')).toBe('not-a-date')
+    expect(formatDate('2026-02-30', { month: 'short', day: 'numeric' })).toBe('2026-02-30')
+    expect(formatDate('6/3/2026')).toBe('6/3/2026')
+    expect(() => formatDate('2026-13-45')).not.toThrow()
+    expect(formatMonth('garbage')).toBe('garbage')
+    expect(formatMonth('2026-06')).toBe('Jun 2026')
   })
 
   it('returns an em dash for empty input', () => {

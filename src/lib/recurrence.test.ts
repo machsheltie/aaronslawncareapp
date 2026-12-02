@@ -30,9 +30,50 @@ describe('scheduleDatesToGenerate', () => {
     expect(new Set(fall.map(weekdayOf))).toEqual(new Set([5]))
   })
 
-  it('starts at today when the schedule began long ago, and includes today itself', () => {
+  it('with no last_generated_date, starts at today when the schedule began long ago (today included)', () => {
     const dates = scheduleDatesToGenerate({ start_date: '2026-01-07', frequency: 'weekly' }, none, '2026-06-03')
     expect(dates).toEqual(['2026-06-03', '2026-06-10', '2026-06-17', '2026-06-24', '2026-07-01'])
+  })
+
+  it('only generates dates after last_generated_date', () => {
+    const dates = scheduleDatesToGenerate(
+      { start_date: '2026-01-07', frequency: 'weekly', last_generated_date: '2026-06-17' },
+      none,
+      '2026-06-03',
+    )
+    expect(dates).toEqual(['2026-06-24', '2026-07-01'])
+  })
+
+  it('extends the window across a DST change from the marker, same weekday', () => {
+    const dates = scheduleDatesToGenerate(
+      { start_date: '2026-02-23', frequency: 'weekly', last_generated_date: '2026-03-02' },
+      none,
+      '2026-03-02',
+    )
+    expect(dates).toEqual(['2026-03-09', '2026-03-16', '2026-03-23', '2026-03-30'])
+    expect(new Set(dates.map(weekdayOf))).toEqual(new Set([1]))
+  })
+
+  it('a job moved off its generated date (Rain Day) is not re-created on the old date', () => {
+    // First run on Jun 3 generates the window and records its last date.
+    const first = scheduleDatesToGenerate({ start_date: '2026-01-07', frequency: 'weekly' }, none, '2026-06-03')
+    const marker = first[first.length - 1]
+    // Rain Day then moves today's job (Jun 3) to Jun 4. The next run, same day, must add nothing.
+    const sched = { start_date: '2026-01-07', frequency: 'weekly' as const, last_generated_date: marker }
+    expect(scheduleDatesToGenerate(sched, none, '2026-06-03')).toEqual([])
+    // The next day too: the old date is never regenerated.
+    expect(scheduleDatesToGenerate(sched, none, '2026-06-04')).toEqual([])
+  })
+
+  it('a cancelled job is not re-created, and a second run on the same day creates nothing', () => {
+    const schedule = { start_date: '2026-06-03', frequency: 'weekly' as const }
+    const run1 = scheduleDatesToGenerate(schedule, none, '2026-06-03')
+    expect(run1).toEqual(['2026-06-03', '2026-06-10', '2026-06-17', '2026-06-24', '2026-07-01'])
+    const marker = run1[run1.length - 1]
+    // Aaron cancels the Jun 10 job from JobDetail (no schedule_skip is added). Runs again, same day:
+    expect(scheduleDatesToGenerate({ ...schedule, last_generated_date: marker }, none, '2026-06-03')).toEqual([])
+    // A week later the window extends by exactly the new date, never the cancelled Jun 10.
+    expect(scheduleDatesToGenerate({ ...schedule, last_generated_date: marker }, none, '2026-06-10')).toEqual(['2026-07-08'])
   })
 
   it('honours skip dates and the end date', () => {
