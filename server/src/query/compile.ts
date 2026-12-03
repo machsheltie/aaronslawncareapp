@@ -302,7 +302,8 @@ function matchesBulkRule(rule: BulkUpdateRule, table: string, values: Record<str
 // alc-dfl: an invoice's payment state changes only through the payment routes (record-payment,
 // delete-invoice, record-refund, create-payment-intent, send-invoice) and the Stripe webhook. They
 // void the Stripe invoice texted to the customer first, so it cannot be paid a second time; an
-// update through /api/query would skip that. The app never writes these columns itself.
+// update or insert through /api/query would skip that. The app never writes these columns itself.
+// An invoice is never hard-deleted through /api/query either (alc-85m).
 export const SERVER_OWNED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   invoices: [
     'payment_status',
@@ -341,6 +342,7 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
     if (rows.length === 0 || !rows.every(isObject)) fail('BAD_VALUES', 'values must be an object or a non-empty array of objects');
     const keys: string[] = [];
     for (const r of rows as Record<string, unknown>[]) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
+    for (const r of rows as Record<string, unknown>[]) refuseServerOwned(table, r);
     const quoted = keys.map((k) => col(schema, table, k));
     if (keys.length === 0) {
       if (rows.length > 1) fail('BAD_VALUES', 'multiple empty rows are not supported');
@@ -388,6 +390,9 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
   // Customers are archived, never deleted (alc-krf, alc-qbw): a delete would cascade away their photos,
   // notes, services and schedules. Archive is an update of archived_at.
   if (table === 'customers') fail('DELETE_NOT_ALLOWED', 'customers cannot be deleted; archive them instead');
+  // alc-85m: an invoice is voided through delete-invoice (it voids the texted payment link, then
+  // sets deleted_at); a hard delete here would lose the payment record and leave the link payable.
+  if (table === 'invoices') fail('DELETE_NOT_ALLOWED', 'invoices cannot be deleted here; use the delete invoice route');
   if (q.values !== undefined) fail('UNSUPPORTED', 'delete does not take values');
   if (!hasFilters) fail('MISSING_FILTER', 'delete requires at least one filter');
   requireDeleteById(q.filters as unknown[]);

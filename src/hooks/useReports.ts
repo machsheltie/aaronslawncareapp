@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { addDays, firstOfMonthsAgo, louisvilleYmd, todayInLouisville } from '@/lib/dates'
-import { OUTSTANDING_STATUSES } from '@/lib/invoiceStatus'
+import { OUTSTANDING_STATUSES, balanceDue } from '@/lib/invoiceStatus'
 
 /** Which date puts a paid invoice in a month: cash = paid_at (Louisville), accrual = invoice_date. */
 export type MonthBasis = 'cash' | 'accrual' | 'both'
@@ -75,7 +75,7 @@ export async function fetchReportStats(
   // Outstanding is what is owed right now, so it ignores the date range.
   const { data: owed, error: owedError } = await api
     .from('invoices')
-    .select('total')
+    .select('total, amount_paid')
     .is('deleted_at', null)
     .in('payment_status', [...OUTSTANDING_STATUSES])
 
@@ -101,7 +101,7 @@ export async function fetchReportStats(
 
   const totalRevenue = sum(paid, 'subtotal')
   const salesTax = sum(paid, 'tax')
-  const outstandingAmount = sum(owed ?? [], 'total')
+  const outstandingAmount = (owed ?? []).reduce((t: number, r: any) => t + balanceDue(r), 0)
 
   // Jobs by status
   const jobsCompleted = jobs?.filter((j: any) => j.status === 'completed').length ?? 0

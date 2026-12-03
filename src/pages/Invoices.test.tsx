@@ -101,6 +101,14 @@ describe('Invoices list (alc-1ev)', () => {
     expect(summary('Collected')).toBe('$100.00')
   })
 
+  it('alc-85m: Outstanding counts a part-paid invoice by its balance, not its total', async () => {
+    state.invoices = [{ ...inv(1, 'unpaid', 80), amount_paid: 50 }, inv(2, 'failed', 30), inv(4, 'paid', 100)]
+    renderWithProviders(<Invoices />)
+    await screen.findByText('INV-20261202-004')
+    await waitFor(() => expect(summary('Outstanding')).toBe('$60.00'))
+    expect(summary('Collected')).toBe('$100.00')
+  })
+
   it("Outstanding stays $90.00 with the 'Paid' filter selected, while the list shows only paid", async () => {
     const user = userEvent.setup()
     renderWithProviders(<Invoices />)

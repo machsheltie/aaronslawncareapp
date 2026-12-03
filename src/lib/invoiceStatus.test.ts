@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { isOverdue, canTakePayment, isOutstanding, OUTSTANDING_STATUSES } from '@/lib/invoiceStatus'
+import { isOverdue, canTakePayment, isOutstanding, balanceDue, OUTSTANDING_STATUSES } from '@/lib/invoiceStatus'
 import { todayInLouisville } from '@/lib/dates'
 
 // alc-1ev: one module decides which invoices are owed, which can take a payment, and which are
@@ -63,5 +63,18 @@ describe('invoice status groups (alc-1ev)', () => {
     expect(canTakePayment('unpaid')).toBe(true)
     expect(canTakePayment('failed')).toBe(true)
     for (const s of ['processing', 'paid', 'refunded']) expect(canTakePayment(s)).toBe(false)
+  })
+})
+
+describe('balance due (alc-85m)', () => {
+  it('is the total less what was already paid; the whole total when nothing was', () => {
+    expect(balanceDue({ total: 80, amount_paid: null })).toBe(80)
+    expect(balanceDue({ total: 80, amount_paid: 0 })).toBe(80)
+    expect(balanceDue({ total: '80.00' as unknown as number, amount_paid: '50.00' as unknown as number })).toBe(30)
+  })
+
+  it('never goes below zero and has no floating-point dust', () => {
+    expect(balanceDue({ total: 80, amount_paid: 90 })).toBe(0)
+    expect(balanceDue({ total: 0.3, amount_paid: 0.1 })).toBe(0.2)
   })
 })

@@ -107,6 +107,18 @@ describe('fetchReportStats', () => {
     })
   })
 
+  describe('Outstanding counts the balance due (alc-85m)', () => {
+    it('a part-paid invoice adds only what is still owed', async () => {
+      setData({
+        invoices: [
+          inv({ total: 80, subtotal: 80, payment_status: 'unpaid', amount_paid: 50 }),
+          inv({ total: 40, subtotal: 40, payment_status: 'failed', amount_paid: null }),
+        ],
+      })
+      expect((await fetchReportStats(range)).outstandingAmount).toBe(70)
+    })
+  })
+
   describe('Revenue and sales tax', () => {
     it('reports revenue before tax and sales tax separately', async () => {
       setData({

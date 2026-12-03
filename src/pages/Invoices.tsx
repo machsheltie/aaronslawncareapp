@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { useInvoices, useDeleteInvoice, PAYMENT_STATUS_OPTIONS } from '@/hooks/useInvoices'
 import MarkPaidModal from '@/components/payments/MarkPaidModal'
 import { formatDate } from '@/lib/dates'
-import { canTakePayment, isOutstanding, isOverdue } from '@/lib/invoiceStatus'
+import { balanceDue, canTakePayment, isOutstanding, isOverdue } from '@/lib/invoiceStatus'
 
 // Each payment flag the webhook sets shows on its row (alc-a3h, alc-0xd; list badges alc-dfl), so
 // Stacey sees it without opening every invoice. The invoice page explains each one.
@@ -37,8 +37,8 @@ export default function Invoices() {
     })
   }
 
-  // Summary stats: Outstanding is unpaid, failed and processing (the same as Reports).
-  const unpaidTotal = allInvoices?.filter(i => isOutstanding(i.payment_status)).reduce((sum, i) => sum + Number(i.total), 0) ?? 0
+  // Summary stats: Outstanding is the balance due on unpaid, failed and processing invoices (the same as Reports).
+  const unpaidTotal = allInvoices?.filter(i => isOutstanding(i.payment_status)).reduce((sum, i) => sum + balanceDue(i), 0) ?? 0
   const paidTotal = allInvoices?.filter(i => i.payment_status === 'paid').reduce((sum, i) => sum + Number(i.total), 0) ?? 0
   // alc-dfl (from the alc-1ev review): a summary that failed to load shows a dash and says so,
   // never $0.00, which would read as nothing owed.

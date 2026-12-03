@@ -162,6 +162,7 @@ async function setup(opts: { stripe?: boolean } = {}) {
     db,
     fake,
     signedWebhook,
+    post,
     query: (body: unknown) => post('/api/query', body),
     recordPayment: (body: unknown) => post('/api/stripe/record-payment', body),
     recordRefund: (body: unknown, auth = true) => post('/api/stripe/record-refund', body, auth),
@@ -610,4 +611,163 @@ test('alc-dfl: a re-delivered void never clears paid_twice, and a link_open flag
   fake.state.voidError = null;
   await signedWebhook(piSucceeded(invoice, 'pi_app', 8000));
   assert.equal((await invoiceRow(db, invoice)).payment_conflict, 'paid_twice');
+});
+
+// ---------- alc-85m ----------
+
+const sendExisting = (post: (p: string, b: unknown) => Promise<{ status: number; json: any }>, id: string) =>
+  post('/api/stripe/send-invoice', { existingInvoiceId: id });
+
+test('alc-85m (1): text-invoice for a part-paid invoice is 409 and makes no Stripe call (the customer is never asked for the full total again)', async () => {
+  const { db, fake, post } = await setup();
+  const invoice = await insertInvoice(db, { total: 80, stripe_invoice_id: 'in_texted' });
+  await setRow(db, invoice, { amount_paid: 50, payment_conflict: 'underpaid', payment_conflict_note: 'short' });
+  fake.invoices.set('in_texted', { status: 'paid' });
+  const before = await invoiceRow(db, invoice);
+
+  const existing = await sendExisting(post, invoice);
+  assert.equal(existing.status, 409);
+  assert.match(existing.json.error, /Part of this invoice was already paid/);
+
+  const fresh = await post('/api/stripe/send-invoice', { invoiceId: invoice, jobData: { customer_id: before.customer_id, service_type: 'mowing', total: 80 } });
+  assert.equal(fresh.status, 409);
+  assert.match(fresh.json.error, /Part of this invoice was already paid/);
+
+  assert.equal(fake.calls.filter((c) => c.method.startsWith('invoices.') || c.method.startsWith('invoiceItems.')).length, 0);
+  assert.deepEqual(await invoiceRow(db, invoice), before);
+});
+
+test('alc-85m (1): an invoice with nothing paid is still sent as before (the guard is only for part-paid)', async () => {
+  const { db, fake, post } = await setup();
+  const invoice = await insertInvoice(db, { total: 80, stripe_invoice_id: 'in_texted' });
+  fake.invoices.set('in_texted', { status: 'open' });
+  const res = await sendExisting(post, invoice);
+  assert.notEqual(res.status, 409);
+});
+
+const LINK_OPEN_NOTE = '2026-12-01: Payment pi_app settled this invoice, but its texted Stripe invoice in_texted could not be voided. Void it in Stripe so the customer cannot pay twice.';
+
+test('alc-85m (3): Refund recorded keeps a link_open flag that was hidden under paid-twice, where the texted link really is still open', async () => {
+  const { db, fake, recordRefund } = await setup();
+  const invoice = await paidTwice(db);
+  fake.invoices.set('in_texted', { status: 'open' });
+  await setRow(db, invoice, { payment_conflict_note: `${LINK_OPEN_NOTE}\n${PAID_TWICE_NOTE}` });
+  assert.equal((await recordRefund({ invoiceId: invoice })).status, 200);
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.payment_conflict, 'link_open');
+  assert.equal(row.payment_conflict_note, `${LINK_OPEN_NOTE}\n${PAID_TWICE_NOTE}\n${TODAY}: Refund recorded.`);
+});
+
+test('alc-85m (3): Refund recorded does not bring back a link_open flag whose texted invoice was voided afterwards', async () => {
+  const { db, fake, recordRefund } = await setup();
+  const invoice = await paidTwice(db);
+  fake.invoices.set('in_texted', { status: 'void' });
+  await setRow(db, invoice, {
+    payment_conflict_note: `${LINK_OPEN_NOTE}\n${TODAY}: Texted Stripe invoice in_texted is now void.\n${PAID_TWICE_NOTE}`,
+  });
+  assert.equal((await recordRefund({ invoiceId: invoice })).status, 200);
+  assert.equal((await invoiceRow(db, invoice)).payment_conflict, null);
+});
+
+test('alc-85m (3): Refund recorded keeps an underpaid flag that was hidden under paid-twice, and clears it when nothing else remains', async () => {
+  const { db, recordRefund } = await setup();
+  const part = await insertInvoice(db, { total: 80, stripe_invoice_id: 'in_texted' });
+  await setRow(db, part, { amount_paid: 50, payment_conflict: 'paid_twice', payment_conflict_note: PAID_TWICE_NOTE });
+  assert.equal((await recordRefund({ invoiceId: part })).status, 200);
+  assert.equal((await invoiceRow(db, part)).payment_conflict, 'underpaid');
+
+  const done = await paidTwice(db);
+  await setRow(db, done, { amount_paid: 80 });
+  assert.equal((await recordRefund({ invoiceId: done })).status, 200);
+  assert.equal((await invoiceRow(db, done)).payment_conflict, null);
+});
+
+test('alc-85m (4): /api/query cannot insert an invoice with a payment column set; an ordinary insert still works', async () => {
+  const { db, query } = await setup();
+  const { rows: c } = await db.query<{ id: string }>(`insert into customers (name, phone, property_address) values ('J', '502-555-0100', '1 Main St') returning id`);
+  const base = { customer_id: c[0].id, due_date: '2026-12-07', subtotal: 80, total: 80 };
+  for (const [col, value] of Object.entries(SERVER_OWNED)) {
+    const res = await query({ table: 'invoices', action: 'insert', values: { ...base, invoice_number: 'X-' + col, [col]: value } });
+    assert.equal(res.status, 400, col);
+    assert.equal(res.json.error.code, 'COLUMN_NOT_WRITABLE', col);
+  }
+  const bulk = await query({ table: 'invoices', action: 'insert', values: [{ ...base, invoice_number: 'X-1' }, { ...base, invoice_number: 'X-2', payment_status: 'paid' }] });
+  assert.equal(bulk.status, 400);
+  assert.equal((await db.query('select 1 from invoices')).rows.length, 0);
+
+  const ok = await query({ table: 'invoices', action: 'insert', values: { ...base, invoice_number: 'X-OK' }, returning: 'invoice_number' });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.json.data, [{ invoice_number: 'X-OK' }]);
+});
+
+test('alc-85m (4): /api/query cannot hard-delete an invoice; delete-invoice (soft delete) still works', async () => {
+  const { db, fake, query, post } = await setup();
+  const invoice = await insertInvoice(db, { total: 80, stripe_invoice_id: 'in_texted' });
+  fake.invoices.set('in_texted', { status: 'open' });
+  for (const filters of [[{ col: 'id', op: 'eq', value: invoice }], [{ col: 'id', op: 'in', value: [invoice] }]]) {
+    const res = await query({ table: 'invoices', action: 'delete', filters });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error.code, 'DELETE_NOT_ALLOWED');
+  }
+  assert.equal((await db.query('select 1 from invoices where id = $1', [invoice])).rows.length, 1);
+  assert.equal(fake.find('invoices.voidInvoice').length, 0);
+
+  const res = await post('/api/stripe/delete-invoice', { invoiceId: invoice });
+  assert.equal(res.status, 200);
+  assert.equal(fake.invoices.get('in_texted')!.status, 'void');
+  assert.notEqual((await invoiceRow(db, invoice)).deleted_at, null);
+});
+
+// ---------- alc-85m round 2: link_open comes back only if Stripe says the link is still payable ----------
+
+test('alc-85m round 2: void failed, then the customer paid the texted link: Refund recorded does not raise link_open', async () => {
+  const { db, fake, signedWebhook, recordRefund } = await setup();
+  const invoice = await insertInvoice(db, { total: 80, stripe_invoice_id: 'in_texted' });
+  fake.invoices.set('in_texted', { status: 'open' });
+  fake.state.voidError = Object.assign(new Error('api down'), { code: 'api_error' });
+  const errors = mock.method(console, 'error', () => {});
+  const warned = mock.method(console, 'warn', () => {});
+  await signedWebhook(piSucceeded(invoice, 'pi_app', 8000));
+  assert.equal((await invoiceRow(db, invoice)).payment_conflict, 'link_open');
+  // The customer pays the texted link too.
+  fake.invoices.get('in_texted')!.status = 'paid';
+  await signedWebhook(invoicePaidEvent(invoice, 'in_texted', 8000));
+  errors.mock.restore();
+  warned.mock.restore();
+  assert.equal((await invoiceRow(db, invoice)).payment_conflict, 'paid_twice');
+
+  assert.equal((await recordRefund({ invoiceId: invoice })).status, 200);
+  assert.equal((await invoiceRow(db, invoice)).payment_conflict, null);
+});
+
+test('alc-85m round 2: void failed, paid-twice hid it, a re-delivered event then voids the link: Refund recorded does not raise link_open', async () => {
+  const { db, fake, signedWebhook, recordRefund } = await setup();
+  const invoice = await insertInvoice(db, { total: 80, stripe_invoice_id: 'in_texted' });
+  fake.invoices.set('in_texted', { status: 'open' });
+  fake.state.voidError = Object.assign(new Error('api down'), { code: 'api_error' });
+  const errors = mock.method(console, 'error', () => {});
+  await signedWebhook(piSucceeded(invoice, 'pi_app', 8000));
+  errors.mock.restore();
+  await setRow(db, invoice, { payment_conflict: 'paid_twice' });
+  fake.state.voidError = null;
+  await signedWebhook(piSucceeded(invoice, 'pi_app', 8000));
+  assert.equal(fake.invoices.get('in_texted')!.status, 'void');
+  assert.equal((await invoiceRow(db, invoice)).payment_conflict, 'paid_twice');
+
+  assert.equal((await recordRefund({ invoiceId: invoice })).status, 200);
+  assert.equal((await invoiceRow(db, invoice)).payment_conflict, null);
+});
+
+test('alc-85m round 2: if Stripe cannot be asked about the texted link, the refund is refused and changes nothing', async () => {
+  const { db, fake, recordRefund } = await setup();
+  const invoice = await paidTwice(db);
+  await setRow(db, invoice, { payment_conflict_note: `${LINK_OPEN_NOTE}
+${PAID_TWICE_NOTE}` });
+  fake.state.retrieveError = new Error('api down');
+  const errors = mock.method(console, 'error', () => {});
+  const before = await invoiceRow(db, invoice);
+  const res = await recordRefund({ invoiceId: invoice });
+  errors.mock.restore();
+  assert.equal(res.status, 502);
+  assert.deepEqual(await invoiceRow(db, invoice), before);
 });

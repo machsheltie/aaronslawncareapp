@@ -423,6 +423,7 @@ export function registerStripeRoutes(
     total: number;
     notes: string | null;
     payment_status: string;
+    amount_paid: number | null;
     stripe_invoice_id: string | null;
     stripe_invoice_url: string | null;
     job_service_type: string | null;
@@ -433,8 +434,8 @@ export function registerStripeRoutes(
 
   async function findInvoice(where: string, params: unknown[]): Promise<AppInvoice | undefined> {
     const { rows } = await db.query<AppInvoice>(
-      `select i.id, i.customer_id, i.total, i.notes, i.payment_status, i.stripe_invoice_id, i.stripe_invoice_url,
-         j.service_type as job_service_type
+      `select i.id, i.customer_id, i.total, i.notes, i.payment_status, i.amount_paid, i.stripe_invoice_id,
+         i.stripe_invoice_url, j.service_type as job_service_type
        from invoices i left join jobs j on j.id = i.job_id
        where ${where}`,
       params,
@@ -463,12 +464,17 @@ export function registerStripeRoutes(
   const WITHDRAW_FAILED =
     'This invoice was paid, deleted or changed while it was being sent, and its Stripe invoice could not be cancelled. Check it in Stripe before the customer pays it.';
   // A reply that stops a send before any Stripe call, or null to go on.
-  const unsendable = (invoice: { id: string; payment_status: string }): Reply | null =>
+  // alc-85m: a part-paid invoice (an underpaid Stripe payment sits in amount_paid) is refused with a
+  // 409, the same as create-payment-intent. A send texts a link for the whole total, so the customer
+  // would be asked to pay it again; the rest is recorded with Mark Paid.
+  const unsendable = (invoice: { id: string; payment_status: string; amount_paid?: number | null }): Reply | null =>
     invoice.payment_status === 'paid'
       ? alreadyPaid(invoice.id)
       : invoice.payment_status === 'processing'
         ? fail(409, PROCESSING_ERROR)
-        : null;
+        : Number(invoice.amount_paid ?? 0) > 0
+          ? fail(409, PART_PAID_ERROR)
+          : null;
 
   // The row is live, neither paid nor processing, and still holds this send's Stripe invoice.
   async function stillSending(invoiceId: string, stripeInvoiceId: string): Promise<boolean> {
@@ -493,7 +499,7 @@ export function registerStripeRoutes(
         return fail(502, WITHDRAW_FAILED);
       }
     }
-    return (live && unsendable({ id: invoiceId, payment_status: live.payment_status })) || fail(409, INVOICE_CHANGED);
+    return (live && unsendable({ id: invoiceId, payment_status: live.payment_status, amount_paid: live.amount_paid })) || fail(409, INVOICE_CHANGED);
   }
 
   // Inserts the unpaid app row. Two invoices numbered at once can collide on invoice_number; the
@@ -597,7 +603,7 @@ export function registerStripeRoutes(
       const { rows } = await db.query(
         `update invoices set stripe_invoice_id = $1, stripe_invoice_url = null
          where id = $2 and stripe_invoice_id is not distinct from $3 and deleted_at is null
-           and payment_status not in ('paid', 'processing')
+           and payment_status not in ('paid', 'processing') and coalesce(amount_paid, 0) = 0
          returning id`,
         [stripeInvoiceId, invoice.id, invoice.stripe_invoice_id],
       );
@@ -896,6 +902,29 @@ export function registerStripeRoutes(
   // does not raise the flag again. The invoice's own payment record is not changed. No Stripe call.
   const REFUND_NOTE_MAX = 500;
 
+  // The flags still true once paid_twice is cleared. link_open needs the note to record a failed
+  // void AND Stripe to say the texted invoice can still be paid now (open or uncollectible): a paid,
+  // void or unknown invoice is never flagged, whatever the note says. A Stripe error throws, so the
+  // refund is refused rather than guessed. With no Stripe client the note alone decides.
+  async function remainingConflict(row: ManagedInvoice): Promise<'link_open' | 'underpaid' | null> {
+    const note = row.payment_conflict_note ?? '';
+    const sid = row.stripe_invoice_id;
+    if (sid && note.includes(` ${sid} could not be voided`)) {
+      if (!config.stripe || !deps.stripe) return 'link_open';
+      let status: string | null | undefined;
+      try {
+        ({ status } = await deps.stripe.invoices.retrieve(sid));
+      } catch (err) {
+        if (!(isObject(err) && err.code === 'resource_missing')) throw err;
+        status = null;
+      }
+      if (status && PAYABLE_STRIPE_INVOICE.has(status)) return 'link_open';
+    }
+    const owed = ['unpaid', 'failed', 'processing'].includes(row.payment_status) && !row.deleted_at;
+    if (owed && cents(row.amount_paid) > 0 && cents(row.amount_paid) < cents(row.total)) return 'underpaid';
+    return null;
+  }
+
   r.add(
     'POST',
     '/api/stripe/record-refund',
@@ -909,16 +938,29 @@ export function registerStripeRoutes(
       if (!isUuid(invoiceId)) return fail(404, 'Invoice not found');
 
       const line = `${todayInLouisville(now())}: Refund recorded.${text ? ` ${text}` : ''}`;
-      const { rows } = await db.query(
-        `update invoices set payment_conflict = null, payment_conflict_note = ${appendNote('$2')}
-         where id = $1 and payment_conflict = 'paid_twice'
-         returning id`,
-        [invoiceId, line],
-      );
-      if (rows.length === 0) {
-        if (!(await loadInvoice(invoiceId))) return fail(404, 'Invoice not found');
+      // alc-85m: the column holds only the highest-ranked flag, so a lower one (link_open, underpaid)
+      // may have been hiding under paid_twice. It is worked out again from the invoice itself rather
+      // than cleared: underpaid while part of the total is paid and the rest still owed; link_open
+      // while the note records a failed void and Stripe says the texted invoice is still payable.
+      const row = await loadInvoice(invoiceId);
+      if (!row) return fail(404, 'Invoice not found');
+      if (row.payment_conflict !== 'paid_twice') {
         return fail(409, 'This invoice is not flagged as paid twice, so there is no refund to record.');
       }
+      let remaining: Awaited<ReturnType<typeof remainingConflict>>;
+      try {
+        remaining = await remainingConflict(row);
+      } catch (err) {
+        console.error(`record-refund: could not check the texted Stripe invoice (invoice ${invoiceId}):`, errorMessage(err));
+        return fail(502, 'Could not check the payment link texted for this invoice with Stripe, so the refund was not recorded. Please try again.');
+      }
+      const { rows } = await db.query(
+        `update invoices set payment_conflict = $3, payment_conflict_note = ${appendNote('$2')}
+         where id = $1 and payment_conflict = 'paid_twice'
+         returning id`,
+        [invoiceId, line, remaining],
+      );
+      if (rows.length === 0) return fail(409, 'This invoice changed while the refund was being recorded. Reload and check it.');
       return { status: 200, json: { success: true, invoiceId } };
     },
     { auth: true },

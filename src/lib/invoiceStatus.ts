@@ -39,3 +39,13 @@ export function isOverdue(
 export function isPartPaid(invoice: { payment_status: string; amount_paid: number | null }): boolean {
   return canTakePayment(invoice.payment_status) && Number(invoice.amount_paid ?? 0) > 0
 }
+
+/**
+ * alc-85m: what is still owed on an invoice: the total less any part already paid through Stripe
+ * (an underpaid card or bank payment). Whole cents, never below zero. The Outstanding totals add
+ * this up, not the full totals.
+ */
+export function balanceDue(invoice: { total: number; amount_paid?: number | null }): number {
+  const cents = Math.round(Number(invoice.total) * 100) - Math.round(Number(invoice.amount_paid ?? 0) * 100)
+  return Math.max(0, cents) / 100
+}
