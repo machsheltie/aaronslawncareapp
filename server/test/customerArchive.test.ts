@@ -200,10 +200,9 @@ test('a customer with no jobs or invoices can still be deleted (mistaken entry)'
 
 test('the migration is additive: existing rows survive, soft-deleted customers become archived, their schedules stop', async () => {
   // Build a database at the state before 003, load rows, then apply 003.
-  const { PGlite } = await import('@electric-sql/pglite');
   const { runMigrations } = await import('../src/migrate.ts');
-  const { wrapPglite } = await import('./helpers.ts');
-  const pg = new PGlite();
+  const { newTestPglite, wrapPglite } = await import('./helpers.ts');
+  const pg = newTestPglite();
   const db = wrapPglite(pg);
   const dir = new URL('../migrations/', import.meta.url);
   await runMigrations(db, dir, (f) => f !== '003_customer_archive.sql' && f !== '011_customer_soft_delete_archives.sql');

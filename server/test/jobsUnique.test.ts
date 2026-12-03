@@ -1,15 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PGlite } from '@electric-sql/pglite';
 import { runMigrations } from '../src/migrate.ts';
-import { wrapPglite } from './helpers.ts';
+import { newTestPglite, wrapPglite } from './helpers.ts';
 import type { Db } from '../src/db.ts';
 
 const dir = new URL('../migrations/', import.meta.url);
 const UNIQUE = '004_jobs_unique_schedule_date.sql';
 
 async function dbBeforeUnique() {
-  const pg = new PGlite();
+  const pg = newTestPglite();
   const db = wrapPglite(pg);
   await runMigrations(db, dir, (f) => f < UNIQUE);
   return { pg, db };

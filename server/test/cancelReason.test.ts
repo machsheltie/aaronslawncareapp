@@ -3,16 +3,15 @@
 // pause cancelled. Existing rows keep a null reason (null = cancelled before this column existed).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PGlite } from '@electric-sql/pglite';
 import { runMigrations } from '../src/migrate.ts';
-import { wrapPglite } from './helpers.ts';
+import { newTestPglite, wrapPglite } from './helpers.ts';
 import type { Db } from '../src/db.ts';
 
 const dir = new URL('../migrations/', import.meta.url);
 const MIGRATION = '008_jobs_cancel_reason.sql';
 
 async function dbBefore008() {
-  const pg = new PGlite();
+  const pg = newTestPglite();
   const db = wrapPglite(pg);
   await runMigrations(db, dir, (f) => f < MIGRATION);
   return { pg, db };

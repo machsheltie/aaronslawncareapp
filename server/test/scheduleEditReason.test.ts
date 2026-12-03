@@ -4,15 +4,14 @@
 // only widens the check, so every existing row still passes and no row is rewritten.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PGlite } from '@electric-sql/pglite';
 import { runMigrations } from '../src/migrate.ts';
-import { wrapPglite } from './helpers.ts';
+import { newTestPglite, wrapPglite } from './helpers.ts';
 
 const dir = new URL('../migrations/', import.meta.url);
 const MIGRATION = '010_jobs_cancel_reason_schedule_edit.sql';
 
 async function setup(upTo: (f: string) => boolean) {
-  const pg = new PGlite();
+  const pg = newTestPglite();
   const db = wrapPglite(pg);
   await runMigrations(db, dir, upTo);
   return { pg, db };

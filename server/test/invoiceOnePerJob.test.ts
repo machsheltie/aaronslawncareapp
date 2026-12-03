@@ -1,8 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PGlite } from '@electric-sql/pglite';
 import { runMigrations } from '../src/migrate.ts';
-import { wrapPglite } from './helpers.ts';
+import { newTestPglite, wrapPglite } from './helpers.ts';
 import type { Db } from '../src/db.ts';
 
 // alc-lwo: one job has at most one live (not deleted) invoice, guaranteed by the database.
@@ -11,7 +10,7 @@ const dir = new URL('../migrations/', import.meta.url);
 const ONE_PER_JOB = '007_invoice_one_live_per_job.sql';
 
 async function dbBefore() {
-  const pg = new PGlite();
+  const pg = newTestPglite();
   const db = wrapPglite(pg);
   await runMigrations(db, dir, (f) => f < ONE_PER_JOB);
   return { pg, db };
