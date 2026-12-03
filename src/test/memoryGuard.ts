@@ -1,5 +1,5 @@
 import { appendFileSync } from 'node:fs'
-import { afterEach } from 'vitest'
+import { afterAll, afterEach, beforeEach } from 'vitest'
 
 // alc-3a2: hard memory guard. --max-old-space-size caps only the V8 heap, not WebAssembly,
 // ArrayBuffers or native memory, so a leaking test used to run until Windows ran out of memory
@@ -27,8 +27,54 @@ export function assertRssWithinBudget(o: { rssBytes: number; budget: number; fil
   )
 }
 
+export const DEFAULT_INTERVAL_MS = 2000
+
+// alc-s8n: afterEach alone only sees a test that has already ended. This timer (unref-ed, so it never
+// keeps the worker alive) samples rss while a test runs and reports the first breach through onBreach.
+export function startRssSampler(o: {
+  budget: number
+  intervalMs: number
+  readRss: () => number
+  currentTest: () => { file: string; name: string }
+  onBreach: (message: string) => void
+}): () => void {
+  let reported = false
+  const timer = setInterval(() => {
+    const rssBytes = o.readRss()
+    if (reported || rssBytes <= o.budget * MB) return
+    reported = true
+    const { file, name } = o.currentTest()
+    try {
+      assertRssWithinBudget({ rssBytes, budget: o.budget, file, name })
+    } catch (e) {
+      o.onBreach((e as Error).message)
+    }
+  }, o.intervalMs)
+  timer.unref()
+  return () => clearInterval(timer)
+}
+
 export function installMemoryGuard(): void {
   let logged = 0
+  let current = { file: 'unknown file', name: 'unknown test' }
+  const interval = Number(process.env.TEST_RSS_INTERVAL_MS)
+  const stop = startRssSampler({
+    budget: budgetMb(),
+    intervalMs: Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_INTERVAL_MS,
+    readRss: () => process.memoryUsage().rss,
+    currentTest: () => current,
+    // A running test cannot be failed from outside, so stop the worker: this is the early stop.
+    onBreach: (message) => {
+      process.stderr.write(`${message}
+`)
+      process.kill(process.pid, 'SIGKILL') // vitest intercepts process.exit, so end the worker outright
+    },
+  })
+  // vitest keeps a worker per pool slot for many files; one sampler per file's setup would stack, so clear it with the file.
+  afterAll(stop)
+  beforeEach(({ task }) => {
+    current = { file: task.file?.name ?? current.file, name: task.name }
+  })
   afterEach(({ task }) => {
     const rssBytes = process.memoryUsage().rss
     const file = task.file?.name ?? 'unknown file'

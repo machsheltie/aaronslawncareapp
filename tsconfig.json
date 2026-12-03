@@ -5,6 +5,8 @@
     "lib": ["ES2020", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "skipLibCheck": true,
+    /* alc-s8n: app src is browser code, so no Node globals ('process', 'Buffer'); tsconfig.test.json adds them for test files */
+    "types": ["vite/client"],
 
     /* Bundler mode */
     "moduleResolution": "bundler",
@@ -36,5 +38,6 @@
     }
   },
   "include": ["src"],
+  "exclude": ["src/**/*.test.ts", "src/**/*.test.tsx", "src/test/**", "src/**/fixtures/**"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

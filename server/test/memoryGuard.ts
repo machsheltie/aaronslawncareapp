@@ -1,5 +1,5 @@
 import { appendFileSync } from 'node:fs';
-import { afterEach } from 'node:test';
+import { afterEach, beforeEach } from 'node:test';
 
 // alc-3a2: hard memory guard. --max-old-space-size caps only the V8 heap, not WebAssembly (PGlite),
 // ArrayBuffers or native memory, so a leaking test used to run until Windows ran out of memory
@@ -31,6 +31,33 @@ export function assertRssWithinBudget(o: { rssBytes: number; budget: number; fil
   );
 }
 
+export const DEFAULT_INTERVAL_MS = 2000;
+
+// alc-s8n: afterEach alone only sees a test that has already ended. This timer (unref-ed, so it never
+// keeps the process alive) samples rss while a test runs and reports the first breach through onBreach.
+export function startRssSampler(o: {
+  budget: number;
+  intervalMs: number;
+  readRss: () => number;
+  currentTest: () => { file: string; name: string };
+  onBreach: (message: string) => void;
+}): () => void {
+  let reported = false;
+  const timer = setInterval(() => {
+    const rssBytes = o.readRss();
+    if (reported || rssBytes <= o.budget * MB) return;
+    reported = true;
+    const { file, name } = o.currentTest();
+    try {
+      assertRssWithinBudget({ rssBytes, budget: o.budget, file, name });
+    } catch (e) {
+      o.onBreach((e as Error).message);
+    }
+  }, o.intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 const installed = Symbol.for('alc.memoryGuard.installed');
 const g = globalThis as Record<symbol, unknown>;
 
@@ -43,6 +70,23 @@ if (!g[installed]) {
     if (process.env.TEST_RSS_PEAK_FILE && peak > 0) {
       appendFileSync(process.env.TEST_RSS_PEAK_FILE, `${Math.round(peak / MB)} ${lastFile}\n`);
     }
+  });
+  let current = { file: 'unknown file', name: 'unknown test' };
+  const interval = Number(process.env.TEST_RSS_INTERVAL_MS);
+  startRssSampler({
+    budget: budgetMb(),
+    intervalMs: Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_INTERVAL_MS,
+    readRss: () => process.memoryUsage().rss,
+    currentTest: () => current,
+    // A running test cannot be failed from outside, so stop the run: this is the early stop.
+    onBreach: (message) => {
+      process.stderr.write(`${message}
+`);
+      process.exit(1);
+    },
+  });
+  beforeEach((t: { name: string; filePath?: string }) => {
+    current = { file: t.filePath ?? current.file, name: t.name };
   });
   afterEach((t: { name: string; filePath?: string }) => {
     const rssBytes = process.memoryUsage().rss;
