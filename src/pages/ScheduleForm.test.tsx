@@ -169,6 +169,22 @@ describe('ScheduleForm: editing (/schedules/:id/edit)', () => {
     expect(screen.queryByText('SCHEDULES PAGE')).not.toBeInTheDocument()
   })
 
+  it("when the schedule is saved but its visits could not be refreshed, the alert says the changes were saved, not that saving failed", async () => {
+    const saved = () => fake.calls.some((c) => c.table === 'recurring_schedules' && c.action === 'update')
+    serve(SCHEDULE, (c) => c.table === 'jobs' && c.action === 'select' && saved())
+    const user = userEvent.setup()
+    editPage()
+    const price = await screen.findByLabelText(/Price per Visit/)
+    await user.clear(price)
+    await user.type(price, '85')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(/changes were saved/i)
+    expect(alert).not.toHaveTextContent(/Couldn't save/i)
+    expect(alert).toHaveTextContent(/Server unreachable/)
+  })
+
   it('a paused schedule: how often it repeats and its dates cannot be edited, and the page says why', async () => {
     serve({ ...SCHEDULE, is_active: false, paused_at: '2026-12-01T00:00:00Z' })
     editPage()

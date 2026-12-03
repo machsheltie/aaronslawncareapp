@@ -189,6 +189,14 @@ function normalised(field: keyof ScheduleChanges, value: unknown): string | numb
   return String(value)
 }
 
+/** The schedule row was saved, but bringing its visits back failed; a retry or the next My Day visit finishes it. */
+export class ScheduleSavedError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'unknown error')
+    this.name = 'ScheduleSavedError'
+  }
+}
+
 /**
  * Saves a change to a recurring schedule and brings its visits still to come in line. Throws on
  * failure.
@@ -212,8 +220,10 @@ function normalised(field: keyof ScheduleChanges, value: unknown): string | numb
  *    skip, a pause) or deleted, one before today, one on a skip date, or one that already has an
  *    invoice.
  *
- * The visits change first and the schedule row last. If a step fails, the schedule still holds the
- * old values, so saving again finds the same changes and finishes the job.
+ * The visits change first, then the schedule row, then the visits that come back. If the row's
+ * save fails, the visits this edit cancelled are put back as they were, so every visit stays as it
+ * was. If the revive after the save fails, the row holds the new values and the next generation or
+ * save brings the visits back.
  */
 export async function updateRecurringSchedule(id: string, changes: ScheduleChanges): Promise<RecurringSchedule> {
   const { data, error } = await api.from('recurring_schedules').select('*').eq('id', id).single()
@@ -252,6 +262,7 @@ export async function updateRecurringSchedule(id: string, changes: ScheduleChang
     if (column) visitValues[column] = saved[f]
   }
   const updatesVisits = Object.keys(visitValues).length > 0
+  let cancelledByThisEdit: string[] = [] // the visits this edit cancels, put back if the schedule save fails
 
   if (updatesVisits || patternMoves || endMoves) {
     // A paused schedule's visits are the ones its pause cancelled: resuming brings them back, so
@@ -292,7 +303,8 @@ export async function updateRecurringSchedule(id: string, changes: ScheduleChang
     }
     // Cancelled with a reason, not left bare: the row keeps its (schedule, date) slot, and a later
     // edit that needs the date again must be able to tell it from a skip or a visit cancelled by hand.
-    await updateVisits(id, today, EDIT_SCHEDULED, stale.map((v) => v.id), { status: 'cancelled', cancel_reason: 'schedule_edit' })
+    cancelledByThisEdit = stale.map((v) => v.id)
+    await updateVisits(id, today, EDIT_SCHEDULED, cancelledByThisEdit, { status: 'cancelled', cancel_reason: 'schedule_edit' })
   }
 
   // An edit-cancelled visit keeps the note it has until it comes back. A visit that only had the
@@ -302,14 +314,24 @@ export async function updateRecurringSchedule(id: string, changes: ScheduleChang
     .from('recurring_schedules')
     .update(patternMoves ? { ...saved, last_generated_date: null } : saved)
     .eq('id', id)
-  if (saveError) throw saveError
+  if (saveError) {
+    // The row still has the old pattern, so put back the visits this edit just cancelled: a moved
+    // visit sits off the pattern, so neither the generator nor a plain save would bring it back.
+    // Best effort: if this fails too, the original error is the one reported.
+    await updateVisits(id, today, EDIT_CANCELLED, cancelledByThisEdit, { status: 'scheduled', cancel_reason: null }).catch(() => {})
+    throw saveError
+  }
 
   // Brought back (from any save, as the generator does) carrying the schedule's values as they are
   // after this edit, since the visit missed every update made while it was cancelled. After the
   // save, not before: a failed save then leaves visits that still match the saved row (the
   // dates the edit cancelled come back on the next generation or save), never visits on a pattern
   // the row does not have. If this step fails the row is saved and a retry or the generator finishes.
-  await reviveFor(merged, today)
+  try {
+    await reviveFor(merged, today)
+  } catch (e) {
+    throw new ScheduleSavedError(e)
+  }
 
   // After a new frequency or start date the marker was cleared, so this generates from the next due
   // date of the new pattern; after a later end date it carries on past the old marker. If it

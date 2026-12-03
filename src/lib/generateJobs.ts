@@ -150,8 +150,7 @@ export async function generateJobsForSchedule(
   const skips = await store.skipDates(schedule.id)
   // First heal a schedule edit that stopped half way: its stale visits were cancelled but the
   // schedule kept the old pattern, so those dates would otherwise stay empty (a cancelled visit
-  // holds its slot, and dates up to the marker are never generated again); or its revive worked and
-  // the save did not, so visits sit on a pattern the schedule does not have.
+  // holds its slot, and dates up to the marker are never generated again).
   await reviveNeededVisits(store, schedule, skips, today, upcoming ?? (await store.upcomingVisits([schedule.id], today)))
   const dates = scheduleDatesToGenerate(schedule, skips, today, LOOKAHEAD_DAYS)
   if (dates.length === 0) return

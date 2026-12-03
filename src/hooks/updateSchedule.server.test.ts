@@ -370,12 +370,13 @@ describe('a schedule edit that fails part-way, and revived visits (alc-8v3)', ()
   const scheduleRow = async () =>
     (await api.from('recurring_schedules').select('*').eq('id', scheduleId).single()).data as Parameters<typeof generateJobsForSchedule>[1]
 
-  it('acceptance 1: a frequency edit fails after cancelling its stale visits; a plain price edit then leaves one live visit on every date', async () => {
+  it('acceptance 1: a frequency edit whose schedule save fails puts back the visits it cancelled; a plain price edit then leaves one live visit on every date', async () => {
     const restore = failScheduleSaves()
     await expect(updateRecurringSchedule(scheduleId, { frequency: 'biweekly' })).rejects.toThrow()
     restore()
     const half = await jobs()
-    expect(half['2026-12-09']).toMatchObject({ status: 'cancelled', cancel_reason: 'schedule_edit' }) // the half-done state
+    expect(half['2026-12-09']).toMatchObject({ status: 'scheduled', cancel_reason: null }) // put back, not left cancelled
+    expect(live(half)).toEqual(WEDNESDAYS)
     expect((await scheduleRow()).frequency).toBe('weekly')
 
     await updateRecurringSchedule(scheduleId, { estimated_price: 85 })
@@ -386,22 +387,22 @@ describe('a schedule edit that fails part-way, and revived visits (alc-8v3)', ()
     for (const d of WEDNESDAYS) expect(j[d], d).toMatchObject({ status: 'scheduled', cancel_reason: null, estimated_price: '85.00' })
   }, 60_000)
 
-  it('acceptance 1: an end-date edit that fails after cutting visits is healed by a plain price edit', async () => {
+  it('acceptance 1: an end-date edit whose schedule save fails puts back the visits it cut', async () => {
     const restore = failScheduleSaves()
     await expect(updateRecurringSchedule(scheduleId, { end_date: '2026-12-16' })).rejects.toThrow()
     restore()
-    expect(live(await jobs())).toEqual(['2026-12-02', '2026-12-09', '2026-12-16'])
+    expect(live(await jobs())).toEqual(WEDNESDAYS)
 
     await updateRecurringSchedule(scheduleId, { estimated_price: 85 })
 
     expect(live(await jobs())).toEqual(WEDNESDAYS)
   }, 60_000)
 
-  it('acceptance 2: the My Day generator also brings the dates back after a failed edit', async () => {
+  it('acceptance 2: after a failed edit the My Day generator finds every visit in place and adds none', async () => {
     const restore = failScheduleSaves()
     await expect(updateRecurringSchedule(scheduleId, { frequency: 'biweekly' })).rejects.toThrow()
     restore()
-    expect(live(await jobs())).toEqual(['2026-12-02', '2026-12-16', '2026-12-30'])
+    expect(live(await jobs())).toEqual(WEDNESDAYS)
 
     await generateJobsForSchedule(generatorStore, await scheduleRow(), todayInLouisville())
 
@@ -565,7 +566,7 @@ describe('schedule-edit edge cases (alc-5gy)', () => {
     expect(j['2026-12-23']).toMatchObject({ status: 'cancelled', cancel_reason: 'schedule_edit' })
   }, 60_000)
 
-  it('acceptance 2: the save works but bringing the visits back fails; the next generation brings them back, and the retried edit finishes too', async () => {
+  it('acceptance 2: the save works but bringing the visits back fails; the next generation brings them back', async () => {
     await updateRecurringSchedule(scheduleId, { frequency: 'biweekly' })
     const inner = globalThis.fetch
     vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
@@ -586,6 +587,25 @@ describe('schedule-edit edge cases (alc-5gy)', () => {
     await generateJobsForSchedule(generatorStore, await scheduleRow(), todayInLouisville())
 
     expect(live(await jobs())).toEqual(WEDNESDAYS)
+  }, 60_000)
+
+  it('alc-kzl acceptance 1: a moved visit and a frequency edit whose schedule save fails; the visit stays scheduled on its moved date, through a generation and a plain save', async () => {
+    await rainMove('2026-12-09', '2026-12-10')
+    const restore = failScheduleSaves()
+    await expect(updateRecurringSchedule(scheduleId, { frequency: 'biweekly' })).rejects.toThrow()
+    restore()
+    expect((await scheduleRow()).frequency).toBe('weekly') // not saved
+
+    const afterFailure = await jobs()
+    expect(afterFailure['2026-12-10']).toMatchObject({ status: 'scheduled', cancel_reason: null })
+    expect(live(afterFailure)).toEqual(['2026-12-02', '2026-12-10', '2026-12-16', '2026-12-23', '2026-12-30'])
+
+    await generateJobsForSchedule(generatorStore, await scheduleRow(), todayInLouisville())
+    await updateRecurringSchedule(scheduleId, { estimated_price: 85 })
+
+    const j = await jobs()
+    expect(j['2026-12-10']).toMatchObject({ status: 'scheduled', cancel_reason: null })
+    expect(live(j)).toEqual(['2026-12-02', '2026-12-10', '2026-12-16', '2026-12-23', '2026-12-30'])
   }, 60_000)
 
   it('regression: a visit Aaron moves by hand on the Edit Job form (no moved flag) is not cancelled by the generator or a save', async () => {

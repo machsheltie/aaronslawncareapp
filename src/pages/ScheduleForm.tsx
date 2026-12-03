@@ -8,6 +8,7 @@ import {
   useUpdateRecurringSchedule,
   useRecurringSchedule,
   FREQUENCY_OPTIONS,
+  ScheduleSavedError,
   type RecurringWithCustomer,
   type ScheduleChanges,
 } from '@/hooks/useRecurringSchedules'
@@ -122,6 +123,10 @@ function ScheduleFields({ schedule }: { schedule?: RecurringWithCustomer }) {
       }
       navigate('/schedules')
     } catch (e) {
+      if (e instanceof ScheduleSavedError) {
+        setSaveError(`The changes were saved, but some upcoming visits could not be refreshed yet (${e.message}). Save again to finish, or they are fixed the next time My Day opens.`)
+        return
+      }
       setSaveError(`Couldn't ${isEditing ? 'save the changes' : 'create the schedule'}: ${e instanceof Error ? e.message : 'unknown error'}`)
     }
   }
