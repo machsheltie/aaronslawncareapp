@@ -44,7 +44,7 @@ const config: Config = {
 
 // failJobInsert: the route's INSERT INTO jobs throws inside the transaction, after the customer
 // insert went through (a dropped connection, a constraint the request could not know about).
-async function setup(opts: { failJobInsert?: boolean | Error } = {}) {
+async function setup(opts: { failJobInsert?: boolean | Error; interleaved?: boolean } = {}) {
   const db = await createTestDb({ business: true });
   dbs.push(db);
   await db.query('insert into app_users (email, password_hash) values ($1, $2)', [EMAIL, await hashPassword(PASSWORD)]);
@@ -58,7 +58,7 @@ async function setup(opts: { failJobInsert?: boolean | Error } = {}) {
   });
   const routeDb: TxDb = {
     query: (text, params) => db.query(text, params),
-    transaction: (fn) => db.transaction((tx) => fn(failing(tx))),
+    transaction: opts.interleaved ? interleavedTransaction(db) : (fn) => db.transaction((tx) => fn(failing(tx))),
   };
   const server = http.createServer(
     createApp({
@@ -98,6 +98,42 @@ async function setup(opts: { failJobInsert?: boolean | Error } = {}) {
     return { status: res.status, json: text ? JSON.parse(text) : undefined };
   };
   return { db, convert };
+}
+
+// alc-2da: PGlite is one connection, so its transactions queue up and can never overlap; that hides
+// a missing row lock. This stand-in lets two transactions run at once, as two Railway Postgres
+// connections would: every query yields to the other transaction, and `select ... for update`
+// takes a per-row lock (keyed by its first parameter, the row id) that is held until the
+// transaction ends, exactly what Postgres does. No ROLLBACK is emulated; these tests only commit.
+// Without the `for update`, both transactions read "not converted" and both insert a customer.
+function interleavedTransaction(db: Db): TxDb['transaction'] {
+  const locks = new Map<string, Promise<void>>();
+  return async (fn) => {
+    const held: Array<() => void> = [];
+    const tx: Db = {
+      async query<R>(text: string, params?: unknown[]) {
+        await new Promise((res) => setImmediate(res));
+        if (/for update/i.test(text)) {
+          const key = String(params?.[0]);
+          while (locks.has(key)) await locks.get(key);
+          let release!: () => void;
+          locks.set(key, new Promise<void>((res) => (release = res)));
+          held.push(() => {
+            locks.delete(key);
+            release();
+          });
+        }
+        const out = await db.query<R>(text, params);
+        await new Promise((res) => setImmediate(res));
+        return out;
+      },
+    };
+    try {
+      return await fn(tx);
+    } finally {
+      for (const release of held) release();
+    }
+  };
 }
 
 type TestDb = Awaited<ReturnType<typeof setup>>['db'];
@@ -404,4 +440,20 @@ test('alc-5gy: a value the database refuses (class 22 data exception) is still a
   const r = await convert(visitId, body());
   assert.equal(r.status, 400, JSON.stringify(r.json));
   await assertUntouched(db, visitId);
+});
+
+// --- alc-2da: two connections at once ---------------------------------------------------------
+
+test('alc-2da: two converts on two overlapping connections make one customer and one job (the row lock serializes them)', async () => {
+  const { db, convert } = await setup({ interleaved: true });
+  const visitId = await insertQuoteVisit(db);
+
+  const [a, b] = await Promise.all([convert(visitId, body()), convert(visitId, body())]);
+
+  assert.equal(a.status, 200, JSON.stringify(a.json));
+  assert.equal(b.status, 200, JSON.stringify(b.json));
+  assert.equal(a.json.data.customer.id, b.json.data.customer.id, 'the loser gets the winner customer, not a new one');
+  assert.equal(a.json.data.job.id, b.json.data.job.id);
+  assert.equal(await count(db, 'customers'), 1);
+  assert.equal(await count(db, "jobs where job_type = 'service'"), 1);
 });
