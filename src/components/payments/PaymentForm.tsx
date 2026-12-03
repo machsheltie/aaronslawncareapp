@@ -5,7 +5,7 @@ import { stripePromise } from '@/lib/stripe'
 import { api } from '@/lib/api'
 import type { InvoiceWithCustomer } from '@/hooks/useInvoices'
 
-type PaymentMethod = 'card' | 'us_bank_account'
+export type PaymentMethod = 'card' | 'us_bank_account'
 
 /** The PaymentIntent status Stripe returned once the payment was confirmed (alc-yk8). */
 export type PaymentResultStatus = PaymentIntent.Status
@@ -19,7 +19,7 @@ type StripeCallbacks = {
    */
   onSubmitted?: () => void
   /** Stripe answered with a PaymentIntent status. Fires even if the popup was closed meanwhile. */
-  onResult?: (status: PaymentResultStatus) => void
+  onResult?: (status: PaymentResultStatus, method: PaymentMethod) => void
   /** Stripe refused or could not confirm the payment; the form shows the error. */
   onFailed?: (error: StripeError) => void
 }
@@ -127,6 +127,7 @@ export default function PaymentForm({
     >
       <CheckoutForm
         amount={Number(invoice.total)}
+        method={paymentMethod}
         returnUrl={`${window.location.origin}/documents/invoices/${invoice.id}`}
         onSuccess={onSuccess}
         onSubmitted={onSubmitted}
@@ -140,6 +141,7 @@ export default function PaymentForm({
 
 function CheckoutForm({
   amount,
+  method,
   returnUrl,
   onSuccess,
   onSubmitted,
@@ -148,6 +150,7 @@ function CheckoutForm({
   onBack,
 }: {
   amount: number
+  method: PaymentMethod
   returnUrl: string
   onBack: () => void
 } & StripeCallbacks) {
@@ -183,11 +186,11 @@ function CheckoutForm({
     // so a card charge, a bank debit that takes days, and a bank account still to be verified
     // never all look like the same silent close.
     setResult(paymentIntent.status)
-    onResult?.(paymentIntent.status)
+    onResult?.(paymentIntent.status, method)
   }
 
   if (result) {
-    return <PaymentResult status={result} amount={amount} onDone={() => onSuccess(result)} />
+    return <PaymentResult status={result} method={method} amount={amount} onDone={() => onSuccess(result)} />
   }
 
   return (
@@ -243,8 +246,25 @@ const RESULT_COPY: Partial<Record<PaymentResultStatus, { title: string; body: st
   },
 }
 
-function PaymentResult({ status, amount, onDone }: { status: PaymentResultStatus; amount: number; onDone: () => void }) {
-  const copy = RESULT_COPY[status] ?? {
+// alc-mf0: a card Stripe asks to confirm again (not a bank account) must not talk about the bank.
+const CARD_ACTION_COPY = {
+  title: 'Card needs another step',
+  body: "The card issuer asked for one more confirmation before this payment can go through. Nothing is charged until it is done, and the invoice stays Unpaid. Check the invoice before taking another payment.",
+  tone: 'wait' as const,
+}
+
+function PaymentResult({
+  status,
+  method,
+  amount,
+  onDone,
+}: {
+  status: PaymentResultStatus
+  method: PaymentMethod
+  amount: number
+  onDone: () => void
+}) {
+  const copy = (status === 'requires_action' && method === 'card' ? CARD_ACTION_COPY : RESULT_COPY[status]) ?? {
     title: 'Payment sent to Stripe',
     body: `Stripe reported the payment as "${status.replace(/_/g, ' ')}". Check the invoice before taking another payment.`,
     tone: 'wait' as const,

@@ -647,7 +647,7 @@ export function registerStripeRoutes(
     const jobId = isUuid(job.job_id) ? job.job_id : null;
 
     let invoice = (await liveInvoice(invoiceId)) ?? (jobId ? await liveInvoiceForJob(jobId) : undefined);
-    const stop = invoice && unsendable(invoice);
+    const stop = invoice && (unsendable(invoice) ?? (await inAppPaymentUnderway(invoice.id, 'send')));
     if (stop) return stop;
 
     // Before the row: an unknown customer fails here, and nothing is written.
@@ -679,7 +679,7 @@ export function registerStripeRoutes(
   async function sendExistingInvoice(stripe: StripeLike, existingInvoiceId: unknown): Promise<Reply> {
     const invoice = isUuid(existingInvoiceId) ? await liveInvoice(existingInvoiceId) : undefined;
     if (!invoice) return fail(404, 'Invoice not found');
-    const stop = unsendable(invoice);
+    const stop = unsendable(invoice) ?? (await inAppPaymentUnderway(invoice.id, 'send'));
     if (stop) return stop;
 
     // Line item description: the job's service type, else the notes, else generic.
@@ -769,10 +769,23 @@ export function registerStripeRoutes(
     return outcome;
   }
 
+  // alc-mf0: the server cannot cancel a pending bank payment, so it says where that is done.
+  // What the 409 says Stacey can do depends on what was refused: recording cash, or texting a link
+  // (alc-mf0: a texted link beside a bank payment awaiting verification could be paid twice).
+  type Refused = 'record' | 'send';
+  const REFUSED_WORDS: Record<Refused, { doing: string; nothing: string }> = {
+    record: { doing: 'recording cash', nothing: 'Nothing was recorded.' },
+    send: { doing: 'texting a new link', nothing: 'Nothing was sent.' },
+  };
+  const cardStepError = (a: Refused) =>
+    `A card payment for this invoice is waiting for the customer to finish confirming it with their card issuer. Wait for them, or cancel the pending payment in the Stripe dashboard before ${REFUSED_WORDS[a].doing} (this app cannot cancel it). ${REFUSED_WORDS[a].nothing}`;
+  const bankVerifyError = (a: Refused) =>
+    `A bank payment for this invoice is waiting for the customer to verify their bank account. Wait for them to verify it, or cancel the pending payment in the Stripe dashboard before ${REFUSED_WORDS[a].doing} (this app cannot cancel it). ${REFUSED_WORDS[a].nothing}`;
+
   // alc-yk8: a card or bank payment taken in the app can be further along at Stripe than the webhook
   // has told the invoice (the popup closed mid-charge, the page reloaded, a bank account waiting on
-  // microdeposits). Recording cash then would be a second payment. A Reply means stop and send it.
-  async function inAppPaymentUnderway(invoiceId: string): Promise<Reply | null> {
+  // microdeposits). Recording cash, or texting a payable link, then would be a second payment. A Reply means stop and send it.
+  async function inAppPaymentUnderway(invoiceId: string, refused: Refused = 'record'): Promise<Reply | null> {
     const { rows } = await db.query<{ stripe_payment_intent_id: string | null }>(
       'select stripe_payment_intent_id from invoices where id = $1',
       [invoiceId],
@@ -780,20 +793,23 @@ export function registerStripeRoutes(
     const intentId = rows[0]?.stripe_payment_intent_id;
     if (!intentId) return null;
     const stripe = requireStripe();
-    let current: { status: string };
+    let current: { status: string; payment_method_types?: string[] };
     try {
       current = await stripe.paymentIntents.retrieve(intentId);
     } catch (err) {
       // Unknown to Stripe (e.g. an id imported from another Stripe mode): it never took money here.
       if (isObject(err) && err.code === 'resource_missing') return null;
-      console.error(`record-payment: could not check payment intent (invoice ${invoiceId}):`, errorMessage(err));
-      return fail(502, 'Could not check the card or bank payment taken for this invoice with Stripe, so nothing was recorded. Please try again.');
+      console.error(`${refused === 'send' ? 'send-invoice' : 'record-payment'}: could not check payment intent (invoice ${invoiceId}):`, errorMessage(err));
+      return fail(502, 'Could not check the card or bank payment taken for this invoice with Stripe, so ' + REFUSED_WORDS[refused].nothing.toLowerCase().replace('.', '') + '. Please try again.');
     }
     if (current.status === 'succeeded') {
-      return fail(409, 'Stripe has already taken a card or bank payment for this invoice. It changes to Paid when Stripe confirms it. Nothing was recorded.');
+      return fail(409, 'Stripe has already taken a card or bank payment for this invoice. It changes to Paid when Stripe confirms it. ' + REFUSED_WORDS[refused].nothing);
+    }
+    if (current.status === 'requires_action') {
+      return fail(409, current.payment_method_types?.includes('us_bank_account') ? bankVerifyError(refused) : cardStepError(refused));
     }
     if (IN_PROGRESS.has(current.status)) {
-      return fail(409, 'A card or bank payment for this invoice is still going through Stripe. Nothing was recorded.');
+      return fail(409, 'A card or bank payment for this invoice is still going through Stripe. ' + REFUSED_WORDS[refused].nothing);
     }
     return null;
   }
@@ -998,6 +1014,35 @@ export function registerStripeRoutes(
     return rows.length;
   };
 
+  // alc-mf0: a bank payment waits for microdeposit verification, which takes days and sends no other
+  // event. Stored in stripe_payment_status so the app still knows after a reload and hides Text
+  // Invoice and Collect Payment (Mark Paid stays; the server refuses it with an explanation while
+  // Stripe has the payment open). Only an unsettled invoice whose status is still
+  // 'intent created' moves, so a late event never overwrites processing, failed or succeeded; the
+  // payment_failed that follows a failed verification replaces it. Cards never wait days: ignored.
+  async function onBankVerification(invoiceId: string, paymentIntentId: string | null, pi: PaymentIntentObject): Promise<void> {
+    if (!paymentIntentId || !pi.payment_method_types?.includes('us_bank_account')) return;
+    await db.query(
+      `update invoices set stripe_payment_status = 'requires_action'
+       where id = $1 and stripe_payment_intent_id = $2 and deleted_at is null
+         and payment_status in ('unpaid', 'failed')
+         and (stripe_payment_status is null
+              or stripe_payment_status in ('requires_payment_method', 'requires_confirmation', 'requires_action'))`,
+      [invoiceId, paymentIntentId],
+    );
+  }
+
+  // alc-mf0: the pending bank payment was canceled (the 409 tells Stacey to do that in Stripe). Its
+  // own intent only: the waiting state clears so the page offers payment actions again.
+  async function onIntentCanceled(invoiceId: string, paymentIntentId: string | null): Promise<void> {
+    if (!paymentIntentId) return;
+    await db.query(
+      `update invoices set stripe_payment_status = 'canceled'
+       where id = $1 and stripe_payment_intent_id = $2 and stripe_payment_status = 'requires_action'`,
+      [invoiceId, paymentIntentId],
+    );
+  }
+
   async function onPaymentIntent(
     stripe: StripeLike,
     type: string,
@@ -1008,6 +1053,8 @@ export function registerStripeRoutes(
     if (!isUuid(invoiceId)) return;
     const paymentIntentId = typeof pi.id === 'string' ? pi.id : null;
     if (type === 'payment_intent.succeeded') return onPaymentSucceeded(stripe, invoiceId, paymentIntentId, pi, set);
+    if (type === 'payment_intent.requires_action') return onBankVerification(invoiceId, paymentIntentId, pi);
+    if (type === 'payment_intent.canceled') return onIntentCanceled(invoiceId, paymentIntentId);
     const updated = await markInvoice(invoiceId, set, { paymentIntentId, notPaid: true });
     if (updated === 0) {
       console.warn(`stripe webhook ${type} updated no invoice (invoice ${invoiceId}, payment intent ${paymentIntentId})`);
@@ -1324,6 +1371,10 @@ export function registerStripeRoutes(
         });
         break;
       }
+      case 'payment_intent.canceled':
+      case 'payment_intent.requires_action':
+        await onPaymentIntent(stripe, event.type, object as PaymentIntentObject, {});
+        break;
       case 'payment_intent.processing':
         await onPaymentIntent(stripe, event.type, object as PaymentIntentObject, {
           payment_status: 'processing',

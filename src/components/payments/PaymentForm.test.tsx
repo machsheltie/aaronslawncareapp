@@ -56,7 +56,8 @@ function renderForm() {
   return done
 }
 
-async function pay(user: ReturnType<typeof userEvent.setup>) {
+async function pay(user: ReturnType<typeof userEvent.setup>, method: 'card' | 'bank' = 'card') {
+  if (method === 'bank') await user.click(screen.getByRole('button', { name: 'Bank Account (ACH)' }))
   await user.click(screen.getByRole('button', { name: 'Continue to Payment' }))
   await user.click(await screen.findByRole('button', { name: 'Pay $80.00' }))
 }
@@ -104,12 +105,26 @@ describe('PaymentForm result step (alc-yk8)', () => {
       paymentIntent: { id: 'pi_3', status: 'requires_action', next_action: { type: 'verify_with_microdeposits' } },
     }
     const done = renderForm()
-    await pay(user)
+    await pay(user, 'bank')
 
     expect(await screen.findByText(/needs to verify/)).toBeVisible()
     expect(screen.queryByText('Payment received')).not.toBeInTheDocument()
     expect(screen.queryByText('Bank payment submitted')).not.toBeInTheDocument()
     expect(done).toEqual([])
+
+    await user.click(screen.getByRole('button', { name: 'Done' }))
+    expect(done).toEqual([['requires_action']])
+  })
+
+  it('alc-mf0: a card that needs another step says so, with no bank account wording, then reports requires_action', async () => {
+    const user = userEvent.setup()
+    state.confirmResult = { paymentIntent: { id: 'pi_4', status: 'requires_action', next_action: { type: 'use_stripe_sdk' } } }
+    const done = renderForm()
+    await pay(user, 'card')
+
+    expect(await screen.findByText('Card needs another step')).toBeVisible()
+    expect(document.body.textContent).not.toMatch(/bank/i)
+    expect(screen.queryByText('Bank account not verified yet')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Done' }))
     expect(done).toEqual([['requires_action']])
@@ -167,7 +182,7 @@ describe('PaymentForm result step (alc-yk8)', () => {
     await waitFor(() => expect(events).toEqual([['submitted', 0]]))
     release()
     expect(await screen.findByText('Bank payment submitted')).toBeVisible()
-    expect(events).toEqual([['submitted', 0], ['result', 'processing']])
+    expect(events).toEqual([['submitted', 0], ['result', 'processing', 'card']])
   })
 
   it('tells the parent when Stripe refuses the payment, with the Stripe error', async () => {

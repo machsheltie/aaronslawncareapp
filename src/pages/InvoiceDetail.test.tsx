@@ -437,16 +437,21 @@ describe('InvoiceDetail Text Invoice (alc-lwo)', () => {
 
 describe('InvoiceDetail after a card or bank payment in the app (alc-yk8)', () => {
   const ACTIONS = ['Mark Paid', /Text Invoice/, /Collect Payment/] as const
+  // alc-mf0: while a payment waits on the customer (bank verification, card step) the server still
+  // takes cash when Stripe has nothing in flight, and refuses with an explanation when it has. So
+  // Mark Paid stays reachable; only the ways to start another charge go.
+  const CHARGE_ACTIONS = [/Text Invoice/, /Collect Payment/] as const
   const CONFIRMING = 'Confirming payment…'
 
   // Real timers while the form is filled in; fake ones from the moment the result is dismissed,
   // so the 3 s polls and the 60 s limit can be stepped through.
-  async function payInApp(status: string, close: 'Done' | 'Close' = 'Done') {
+  async function payInApp(status: string, close: 'Done' | 'Close' = 'Done', method: 'card' | 'bank' = 'card') {
     const user = userEvent.setup()
     state.confirmResult = { paymentIntent: { id: 'pi_app', status } }
     state.invokeReply = { status: 200, body: { clientSecret: 'pi_app_secret_test' } }
     const rendered = renderPage()
     await user.click(await screen.findByRole('button', { name: /Collect Payment/ }))
+    if (method === 'bank') await user.click(screen.getByRole('button', { name: 'Bank Account (ACH)' }))
     await user.click(screen.getByRole('button', { name: 'Continue to Payment' }))
     await user.click(await screen.findByRole('button', { name: 'Pay $80.00' }))
     await screen.findByRole('button', { name: 'Done' })
@@ -536,8 +541,10 @@ describe('InvoiceDetail after a card or bank payment in the app (alc-yk8)', () =
   })
 
   it('alc-1ev finding: after paying a failed invoice, the failed banner and Mark Paid are hidden while Stripe confirms', async () => {
+    // create-payment-intent resets stripe_payment_status to the new intent's status (alc-mf0).
     const failed = invoice({ payment_status: 'failed', stripe_payment_status: 'failed' })
-    state.invoiceQueue = [failed, failed, invoice({ payment_status: 'paid', payment_method: 'credit_card', amount_paid: 80 })]
+    const retrying = invoice({ payment_status: 'failed', stripe_payment_status: 'requires_payment_method' })
+    state.invoiceQueue = [failed, retrying, invoice({ payment_status: 'paid', payment_method: 'credit_card', amount_paid: 80 })]
     await payInApp('succeeded')
 
     expect(screen.getByText(CONFIRMING)).toBeVisible()
@@ -578,18 +585,19 @@ describe('InvoiceDetail after a card or bank payment in the app (alc-yk8)', () =
 
   it('a bank account awaiting verification says the customer needs to verify, hides the payment actions and does not poll', async () => {
     state.invoiceQueue = [invoice()]
-    await payInApp('requires_action')
+    await payInApp('requires_action', 'Done', 'bank')
 
     expect(screen.getByText(/needs to verify/)).toBeVisible()
     expect(screen.queryByText(CONFIRMING)).not.toBeInTheDocument()
-    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    for (const name of CHARGE_ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Mark Paid' })).toBeVisible()
 
     await tick(30_000)
     expect(state.invoiceReads).toBe(1)
   })
 
   // alc-yk8 round 2: Stacey closes the popup with × while Stripe is still processing the charge.
-  async function closeWhileProcessing(result: Record<string, unknown>) {
+  async function closeWhileProcessing(result: Record<string, unknown>, method: 'card' | 'bank' = 'card') {
     const user = userEvent.setup()
     let release!: () => void
     state.confirmGate = new Promise<void>((r) => (release = r))
@@ -597,6 +605,7 @@ describe('InvoiceDetail after a card or bank payment in the app (alc-yk8)', () =
     state.invokeReply = { status: 200, body: { clientSecret: 'pi_app_secret_test' } }
     renderPage()
     await user.click(await screen.findByRole('button', { name: /Collect Payment/ }))
+    if (method === 'bank') await user.click(screen.getByRole('button', { name: 'Bank Account (ACH)' }))
     await user.click(screen.getByRole('button', { name: 'Continue to Payment' }))
     await user.click(await screen.findByRole('button', { name: 'Pay $80.00' }))
     await screen.findByRole('button', { name: 'Processing...' })
@@ -643,10 +652,36 @@ describe('InvoiceDetail after a card or bank payment in the app (alc-yk8)', () =
 
   it('round 2: × while processing, then Stripe says the bank account needs verifying: the verification notice shows', async () => {
     state.invoiceQueue = [invoice()]
-    const stripeAnswers = await closeWhileProcessing({ paymentIntent: { id: 'pi_app', status: 'requires_action' } })
+    const stripeAnswers = await closeWhileProcessing({ paymentIntent: { id: 'pi_app', status: 'requires_action' } }, 'bank')
     await stripeAnswers()
     expect(screen.getByText(/needs to verify/)).toBeVisible()
-    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    for (const name of CHARGE_ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Mark Paid' })).toBeVisible()
+  })
+
+  it('alc-mf0 (1): a card that needs another step says so on the page, without bank account wording', async () => {
+    state.invoiceQueue = [invoice()]
+    await payInApp('requires_action', 'Done', 'card')
+    const notice = screen.getByText(/card needs another step/i).closest('[role="status"]')!
+    expect(notice).toBeVisible()
+    expect(notice.textContent).not.toMatch(/bank/i)
+    // alc-mf0 round 2: a card left at its extra step must not leave the page with no way out.
+    for (const name of CHARGE_ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Mark Paid' })).toBeVisible()
+  })
+
+  it("alc-mf0 (2): the webhook marks the invoice failed while the page is confirming: the poll stops and the failure shows, not 'Confirming payment'", async () => {
+    state.invoiceQueue = [invoice(), invoice({ payment_status: 'failed', stripe_payment_status: 'failed' })]
+    await payInApp('succeeded')
+    expect(screen.getByText(CONFIRMING)).toBeVisible()
+
+    await tick(3000)
+    expect(screen.getByText('The last payment attempt failed')).toBeVisible()
+    expect(screen.queryByText(CONFIRMING)).not.toBeInTheDocument()
+    for (const name of ACTIONS) expect(screen.getByRole('button', { name })).toBeVisible()
+    const reads = state.invoiceReads
+    await tick(30_000)
+    expect(state.invoiceReads).toBe(reads)
   })
 
   it('round 2: while the popup shows the result, the payment actions on the page are already gone', async () => {
@@ -660,5 +695,54 @@ describe('InvoiceDetail after a card or bank payment in the app (alc-yk8)', () =
     await user.click(await screen.findByRole('button', { name: 'Pay $80.00' }))
     await screen.findByRole('button', { name: 'Done' })
     for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+  })
+})
+
+describe('InvoiceDetail reloaded during bank verification (alc-mf0 3)', () => {
+  const ACTIONS = ['Mark Paid', /Text Invoice/, /Collect Payment/] as const
+  const CHARGE_ACTIONS = [/Text Invoice/, /Collect Payment/] as const
+
+  it('an unpaid invoice whose bank payment awaits verification shows the notice and offers no payment action, with no polling', async () => {
+    state.invoice = invoice({ stripe_payment_status: 'requires_action' })
+    renderPage()
+    expect(await screen.findByText(/needs to verify/)).toBeVisible()
+    for (const name of CHARGE_ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Mark Paid' })).toBeVisible()
+    expect(state.invoiceReads).toBe(1)
+  })
+
+  it('a failed invoice whose retried bank payment awaits verification also hides the actions and the failed banner', async () => {
+    state.invoice = invoice({ payment_status: 'failed', stripe_payment_status: 'requires_action' })
+    renderPage()
+    expect(await screen.findByText(/needs to verify/)).toBeVisible()
+    expect(screen.queryByText('The last payment attempt failed')).not.toBeInTheDocument()
+    for (const name of CHARGE_ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Mark Paid' })).toBeVisible()
+  })
+
+  it("alc-mf0 round 3: Text Invoice refused by the server (a bank payment is open at Stripe) shows its reason, and Mark Paid stays", async () => {
+    // The live webhook has not stored the wait, so the page still offers Text Invoice.
+    state.invoice = invoice()
+    const reason = 'A bank payment for this invoice is waiting for the customer to verify their bank account. Wait for them to verify it, or cancel the pending payment in the Stripe dashboard before texting a new link (this app cannot cancel it). Nothing was sent.'
+    state.invokeReply = { status: 409, body: { error: reason } }
+    const user = userEvent.setup()
+    renderPage()
+    await user.click(await screen.findByRole('button', { name: /Text Invoice/ }))
+    expect(await screen.findByText(reason)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Mark Paid' })).toBeVisible()
+  })
+
+  it('a canceled bank payment (stripe_payment_status canceled) gives every payment action back', async () => {
+    state.invoice = invoice({ stripe_payment_status: 'canceled' })
+    renderPage()
+    for (const name of ACTIONS) expect(await screen.findByRole('button', { name })).toBeVisible()
+    expect(screen.queryByText(/needs to verify/)).not.toBeInTheDocument()
+  })
+
+  it('an unpaid invoice with an intent that was only created still offers every action', async () => {
+    state.invoice = invoice({ stripe_payment_status: 'requires_payment_method' })
+    renderPage()
+    for (const name of ACTIONS) expect(await screen.findByRole('button', { name })).toBeVisible()
+    expect(screen.queryByText(/needs to verify/)).not.toBeInTheDocument()
   })
 })

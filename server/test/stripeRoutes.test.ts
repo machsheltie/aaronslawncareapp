@@ -786,6 +786,41 @@ test('send-invoice without PHOTO_LINK_SECRET omits the photo link', async () => 
   assert.equal((fake.find('invoiceItems.create')[0].args[0] as { description: string }).description, 'Mowing');
 });
 
+// alc-mf0 round 3: a texted link must never be offered while an in-app payment is still open at
+// Stripe: the customer could pay the link and then verify the microdeposits, and be charged twice.
+test('alc-mf0: send-invoice refuses 409 while the stored payment intent awaits the customer, is processing or succeeded', async () => {
+  const { db, fake, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  const wording: Record<string, RegExp> = {
+    requires_action: /waiting for the customer to verify their bank account.*Nothing was sent/,
+    processing: /still going through Stripe.*Nothing was sent/,
+    succeeded: /already taken a card or bank payment.*Nothing was sent/,
+  };
+  for (const [piStatus, pattern] of Object.entries(wording)) {
+    const invoice = await insertInvoice(db, customer);
+    await setRow(db, invoice, { stripe_payment_intent_id: 'pi_app', stripe_payment_status: 'requires_payment_method' });
+    fake.calls.length = 0;
+    fake.state.piStatus = piStatus;
+    fake.state.piTypes = ['us_bank_account'];
+    const res = await sendInvoice({ existingInvoiceId: invoice });
+    assert.equal(res.status, 409, piStatus);
+    assert.match(String((res.json as { error: string }).error), pattern, piStatus);
+    assert.deepEqual(fake.calls.map((c) => [c.method, c.args[0]]), [['paymentIntents.retrieve', 'pi_app']], piStatus);
+  }
+});
+
+test('alc-mf0: send-invoice goes ahead when the stored payment intent was canceled or never confirmed', async () => {
+  const { db, fake, sendInvoice } = await setup();
+  const customer = await insertCustomer(db);
+  for (const piStatus of ['canceled', 'requires_payment_method']) {
+    const invoice = await insertInvoice(db, customer);
+    await setRow(db, invoice, { stripe_payment_intent_id: 'pi_app', stripe_payment_status: 'requires_payment_method' });
+    fake.state.piStatus = piStatus;
+    const res = await sendInvoice({ existingInvoiceId: invoice });
+    assert.equal(res.status, 200, piStatus);
+  }
+});
+
 test('send-invoice {existingInvoiceId}: alreadyPaid, fast path, create, not found', async () => {
   const { db, fake, sendInvoice } = await setup();
   const customer = await insertCustomer(db);
@@ -1393,6 +1428,63 @@ test('webhook processing, payment_failed, checkout.session.completed, unknown an
   assert.equal((await invoiceRow(db, d)).payment_status, 'unpaid');
 });
 
+test('alc-mf0: webhook payment_intent.requires_action for a bank payment stores that it awaits verification, and only that', async () => {
+  const { db, signedWebhook } = await setup();
+  const customer = await insertCustomer(db);
+  const bank = { payment_method_types: ['us_bank_account'] };
+  const invoice = await insertInvoice(db, customer);
+  await db.query(
+    `update invoices set stripe_payment_intent_id = 'pi_test_1', stripe_payment_status = 'requires_payment_method' where id = $1`,
+    [invoice],
+  );
+  assert.deepEqual(await signedWebhook(piEvent('payment_intent.requires_action', invoice, bank)), { status: 200, json: { received: true } });
+  const row = await invoiceRow(db, invoice);
+  assert.equal(row.stripe_payment_status, 'requires_action');
+  assert.equal(row.payment_status, 'unpaid');
+
+  // A card needing another step, another intent's event, and a settled invoice change nothing.
+  const warned = mock.method(console, 'warn', () => {});
+  const card = await insertInvoice(db, customer);
+  await signedWebhook(piEvent('payment_intent.requires_action', card));
+  assert.equal((await invoiceRow(db, card)).stripe_payment_status, null);
+  const other = await insertInvoice(db, customer);
+  await db.query(`update invoices set stripe_payment_intent_id = 'pi_new' where id = $1`, [other]);
+  await signedWebhook(piEvent('payment_intent.requires_action', other, { ...bank, id: 'pi_old' }));
+  assert.equal((await invoiceRow(db, other)).stripe_payment_status, null);
+  const paid = await insertInvoice(db, customer, { payment_status: 'paid' });
+  await db.query(`update invoices set stripe_payment_status = 'succeeded' where id = $1`, [paid]);
+  await signedWebhook(piEvent('payment_intent.requires_action', paid, bank));
+  assert.equal((await invoiceRow(db, paid)).stripe_payment_status, 'succeeded');
+  // A late requires_action never overwrites a processing or failed state, and the failure that
+  // follows verification clears it.
+  const late = await insertInvoice(db, customer);
+  await signedWebhook(piEvent('payment_intent.processing', late, bank));
+  await signedWebhook(piEvent('payment_intent.requires_action', late, bank));
+  assert.equal((await invoiceRow(db, late)).stripe_payment_status, 'processing');
+  warned.mock.restore();
+  await signedWebhook(piEvent('payment_intent.payment_failed', invoice, bank));
+  const failed = await invoiceRow(db, invoice);
+  assert.deepEqual([failed.payment_status, failed.stripe_payment_status], ['failed', 'failed']);
+});
+
+test('alc-mf0: a canceled bank payment clears the awaiting-verification state, only for its own intent', async () => {
+  const { db, signedWebhook } = await setup();
+  const customer = await insertCustomer(db);
+  const bank = { payment_method_types: ['us_bank_account'] };
+  const invoice = await insertInvoice(db, customer);
+  await db.query(`update invoices set stripe_payment_intent_id = 'pi_test_1', stripe_payment_status = 'requires_payment_method' where id = $1`, [invoice]);
+  await signedWebhook(piEvent('payment_intent.requires_action', invoice, bank));
+  assert.equal((await invoiceRow(db, invoice)).stripe_payment_status, 'requires_action');
+
+  const warned = mock.method(console, 'warn', () => {});
+  await signedWebhook(piEvent('payment_intent.canceled', invoice, { ...bank, id: 'pi_old' }));
+  assert.equal((await invoiceRow(db, invoice)).stripe_payment_status, 'requires_action');
+  warned.mock.restore();
+  assert.deepEqual(await signedWebhook(piEvent('payment_intent.canceled', invoice, bank)), { status: 200, json: { received: true } });
+  const row = await invoiceRow(db, invoice);
+  assert.deepEqual([row.payment_status, row.stripe_payment_status], ['unpaid', 'canceled']);
+});
+
 test('webhook: a late processing or failed event never pulls a paid invoice back', async () => {
   const { db, signedWebhook } = await setup();
   const customer = await insertCustomer(db);
@@ -1789,12 +1881,17 @@ test('record-payment: the invoice paid by the webhook during the void is 409 and
 
 const IN_APP_PAID = 'Stripe has already taken a card or bank payment for this invoice. It changes to Paid when Stripe confirms it. Nothing was recorded.';
 const IN_APP_PENDING = 'A card or bank payment for this invoice is still going through Stripe. Nothing was recorded.';
+// alc-mf0: a bank payment awaiting verification says what Stacey can do about cash.
+const IN_APP_VERIFY =
+  'A bank payment for this invoice is waiting for the customer to verify their bank account. Wait for them to verify it, or cancel the pending payment in the Stripe dashboard before recording cash (this app cannot cancel it). Nothing was recorded.';
+const IN_APP_CARD_STEP =
+  'A card payment for this invoice is waiting for the customer to finish confirming it with their card issuer. Wait for them, or cancel the pending payment in the Stripe dashboard before recording cash (this app cannot cancel it). Nothing was recorded.';
 const IN_APP_UNKNOWN = 'Could not check the card or bank payment taken for this invoice with Stripe, so nothing was recorded. Please try again.';
 
 test('alc-yk8: record-payment refuses while the stored payment intent is processing, awaiting verification or succeeded (409, nothing changed, no void)', async () => {
   const { db, fake, recordPayment } = await setup();
   const customer = await insertCustomer(db);
-  const expected: Record<string, string> = { processing: IN_APP_PENDING, requires_action: IN_APP_PENDING, succeeded: IN_APP_PAID };
+  const expected: Record<string, string> = { processing: IN_APP_PENDING, requires_action: IN_APP_VERIFY, succeeded: IN_APP_PAID };
   for (const [piStatus, error] of Object.entries(expected)) {
     for (const payment_status of ['unpaid', 'failed']) {
       const invoice = await insertInvoice(db, customer, { payment_status, stripe_invoice_id: 'in_open' });
@@ -1802,12 +1899,22 @@ test('alc-yk8: record-payment refuses while the stored payment intent is process
       const before = await invoiceRow(db, invoice);
       fake.calls.length = 0;
       fake.state.piStatus = piStatus;
+      fake.state.piTypes = piStatus === 'requires_action' ? ['us_bank_account'] : ['card'];
       assert.deepEqual(await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' }), { status: 409, json: { error } }, `${piStatus}/${payment_status}`);
       assert.deepEqual(await invoiceRow(db, invoice), before, `${piStatus}/${payment_status}`);
       // Asked Stripe about the intent, and left the texted link alone.
       assert.deepEqual(fake.calls.map((c) => [c.method, c.args[0]]), [['paymentIntents.retrieve', 'pi_app']]);
     }
   }
+});
+
+test('alc-mf0: record-payment 409 for a card awaiting another step uses card wording, not bank wording', async () => {
+  const { db, fake, recordPayment } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db));
+  await setRow(db, invoice, { stripe_payment_intent_id: 'pi_app', stripe_payment_status: 'requires_payment_method' });
+  fake.state.piStatus = 'requires_action';
+  fake.state.piTypes = ['card'];
+  assert.deepEqual(await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' }), { status: 409, json: { error: IN_APP_CARD_STEP } });
 });
 
 test('alc-yk8: record-payment records cash when the stored intent never took money, or Stripe does not know it', async () => {

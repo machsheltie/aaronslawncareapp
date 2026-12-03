@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
 import { useInvoice, useDeleteInvoice, useCreateStripeInvoice, useRecordRefund, PAYMENT_STATUS_OPTIONS } from '@/hooks/useInvoices'
-import PaymentForm, { type PaymentResultStatus } from '@/components/payments/PaymentForm'
+import PaymentForm, { type PaymentMethod, type PaymentResultStatus } from '@/components/payments/PaymentForm'
 import MarkPaidModal from '@/components/payments/MarkPaidModal'
 import { useQueryClient } from '@tanstack/react-query'
 import { downloadInvoicePdf } from '@/lib/generateInvoicePdf'
@@ -15,7 +15,7 @@ import { canTakePayment, isOverdue, isPartPaid } from '@/lib/invoiceStatus'
 // after Stripe answered, it polls the invoice.
 const POLL_MS = 3000
 const POLL_LIMIT_MS = 60_000
-type AfterPayment = 'confirming' | 'slow' | 'verify'
+type AfterPayment = 'confirming' | 'slow' | 'verify' | 'verifyCard'
 // Stripe errors that mean the payment was refused and no money moved. Anything else (a lost
 // connection, a Stripe outage) may still have charged, so the page keeps waiting on the webhook.
 const REFUSED_ERRORS: ReadonlySet<string> = new Set(['card_error', 'validation_error'])
@@ -26,7 +26,9 @@ export default function InvoiceDetail() {
   const queryClient = useQueryClient()
   const [afterPayment, setAfterPayment] = useState<AfterPayment | null>(null)
   const [pollUntilPaid, setPollUntilPaid] = useState(false)
-  const { data: invoice, isLoading, error } = useInvoice(id, { pollMs: pollUntilPaid ? POLL_MS : false })
+  // When Pay was pressed: a 'failed' read from before then is the old failure, not this payment's.
+  const submittedAt = useRef(0)
+  const { data: invoice, isLoading, error, dataUpdatedAt } = useInvoice(id, { pollMs: pollUntilPaid ? POLL_MS : false })
   const deleteInvoice = useDeleteInvoice()
   const createStripeInvoice = useCreateStripeInvoice()
   const [showPayment, setShowPayment] = useState(false)
@@ -54,6 +56,18 @@ export default function InvoiceDetail() {
       predicate: (query) => query.queryKey[1] !== invoice.id,
     })
   }, [invoice, stillPayable, afterPayment, queryClient])
+  // alc-mf0: the webhook marked this payment failed while the page was confirming. It was read after
+  // Pay was pressed (create-payment-intent resets stripe_payment_status, so an old failure reads
+  // differently), so the wait is over: show the failure and the payment actions again.
+  const failedSinceSubmit =
+    !!invoice &&
+    (afterPayment === 'confirming' || afterPayment === 'slow') &&
+    invoice.payment_status === 'failed' &&
+    invoice.stripe_payment_status === 'failed' &&
+    dataUpdatedAt >= submittedAt.current
+  useEffect(() => {
+    if (failedSinceSubmit) setAfterPayment(null)
+  }, [failedSinceSubmit])
   useEffect(() => {
     if (afterPayment !== 'confirming' || showPayment) return
     const timer = setTimeout(() => setAfterPayment('slow'), POLL_LIMIT_MS)
@@ -61,10 +75,14 @@ export default function InvoiceDetail() {
   }, [afterPayment, showPayment])
 
   // The popup reports each step; these keep the page's own state, which outlives the popup.
-  const paymentSubmitted = () => setAfterPayment('confirming')
-  const paymentAnswered = (status: PaymentResultStatus) => {
+  const paymentSubmitted = () => {
+    submittedAt.current = Date.now()
+    setAfterPayment('confirming')
+  }
+  const paymentAnswered = (status: PaymentResultStatus, method: PaymentMethod) => {
     setPaymentResult(status)
-    setAfterPayment((prev) => (status === 'requires_action' ? 'verify' : (prev ?? 'confirming')))
+    const verify = method === 'card' ? 'verifyCard' : 'verify'
+    setAfterPayment((prev) => (status === 'requires_action' ? verify : (prev ?? 'confirming')))
   }
   const paymentFailed = (err: { type: string }) => {
     if (REFUSED_ERRORS.has(err.type)) setAfterPayment(null)
@@ -139,8 +157,15 @@ export default function InvoiceDetail() {
   const statusInfo = PAYMENT_STATUS_OPTIONS.find(s => s.value === invoice.payment_status)
   const overdue = isOverdue(invoice)
   // Waiting on Stripe after a payment taken here (alc-yk8): no second payment meanwhile.
-  const awaitingStripe = afterPayment !== null && stillPayable
+  // alc-mf0: after a reload the page no longer knows a payment was taken here, but the webhook has
+  // stored that a bank payment awaits microdeposit verification (stripe_payment_status).
+  const bankVerifying = stillPayable && invoice.stripe_payment_status === 'requires_action'
+  const awaitingStripe = (afterPayment !== null && stillPayable) || bankVerifying
   // Unpaid, or the last card or bank payment failed (alc-1ev). Not while a bank payment is clearing.
+  // alc-mf0: a bank payment waiting on verification or a card at its extra step never leaves the page
+  // without a way out: the charge actions go, Mark Paid stays. The server records cash when Stripe has
+  // nothing in flight, and otherwise refuses with what to do (wait, or cancel in Stripe).
+  const waitingOnCustomer = stillPayable && (afterPayment === 'verify' || afterPayment === 'verifyCard' || bankVerifying)
   const payable = canTakePayment(invoice.payment_status) && !awaitingStripe
   // alc-dfl: part already paid through Stripe. Only Mark Paid takes the rest; a texted link or a card
   // payment would charge the whole total again (the server refuses the card payment too).
@@ -167,7 +192,7 @@ export default function InvoiceDetail() {
           </div>
         </div>
         <div className="flex gap-2">
-          {payable && (
+          {(payable || waitingOnCustomer) && (
             <button
               onClick={() => setShowMarkPaid(true)}
               className="bg-green-600 text-white px-4 py-2 rounded-md text-sm font-medium hover:bg-green-700 transition-colors"
@@ -210,7 +235,8 @@ export default function InvoiceDetail() {
           }}
         />
       )}
-      {awaitingStripe && afterPayment === 'verify' && <BankVerificationNotice />}
+      {awaitingStripe && (afterPayment === 'verify' || (bankVerifying && afterPayment === null)) && <BankVerificationNotice />}
+      {awaitingStripe && afterPayment === 'verifyCard' && <CardActionNotice />}
 
       {invoice.payment_status === 'failed' && !awaitingStripe && <PaymentFailedNotice />}
       {invoice.payment_status === 'processing' && <PaymentProcessingNotice />}
@@ -504,6 +530,19 @@ function BankVerificationNotice() {
       <p className="mt-1 text-sm text-yellow-800">
         The customer needs to verify their bank account before the bank payment can go through. This invoice stays
         Unpaid until it clears. Don't mark it paid by hand or take another payment meanwhile, or they could pay twice.
+      </p>
+    </div>
+  )
+}
+
+// alc-mf0: a card Stripe asked to confirm again. No days of waiting, so no bank wording.
+function CardActionNotice() {
+  return (
+    <div role="status" className="mb-4 rounded-lg border border-yellow-200 bg-yellow-50 px-4 py-3">
+      <p className="font-semibold text-yellow-900">The customer's card needs another step</p>
+      <p className="mt-1 text-sm text-yellow-800">
+        The card issuer asked for one more confirmation. This invoice stays Unpaid until the payment goes through.
+        Check it before marking it paid or taking another payment, or they could pay twice.
       </p>
     </div>
   )
