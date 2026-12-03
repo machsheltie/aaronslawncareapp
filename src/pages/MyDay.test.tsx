@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { JobWithCustomer } from '@/hooks/useJobs'
@@ -18,11 +18,15 @@ let reminders: { id: string; reminder_date: string; note: string; is_completed: 
 let jobs: JobWithCustomer[] | undefined = []
 let jobsError = false
 let jobsPaused = false
+let jobsRestored = false
+let jobsSavedAt = 0
+const prefetchOfflineWindowHook = vi.fn()
 const refetchJobs = vi.fn()
 
 vi.mock('@/hooks/useJobs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useJobs')>()),
-  useJobs: () => ({ data: jobs, isLoading: false, isError: jobsError, isSuccess: !jobsError && !jobsPaused, isFetching: false, refetch: refetchJobs }),
+  useJobs: () => ({ data: jobs, isLoading: false, isError: jobsError, isSuccess: !jobsError && (!jobsPaused || jobsRestored), isFetching: false, fetchStatus: jobsPaused ? 'paused' : 'idle', dataUpdatedAt: jobsSavedAt, refetch: refetchJobs }),
+  usePrefetchOfflineWindow: (...a: unknown[]) => prefetchOfflineWindowHook(...a),
   useUpdateJob: (o?: unknown) => (hookOptions.updateJob = o, { mutate: updateJob, isPending: updatePending }),
   useCreateJob: () => ({ mutateAsync: createJobMutate, mutate: createJobMutate }),
   useRescheduleJob: (o?: unknown) => (hookOptions.reschedule = o, { mutate: rescheduleMutate, isPending: false }),
@@ -160,6 +164,46 @@ describe('MyDay when the jobs request fails', () => {
     expect(screen.queryByText(/No jobs today/)).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Retry' }))
     expect(refetchJobs).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('MyDay offline, showing jobs restored from the phone', () => {
+  beforeEach(() => {
+    jobs = [quoteVisit('scheduled')]
+    jobsError = false
+    jobsPaused = true
+    jobsRestored = true
+    // 12:42 UTC on 10 Dec is 7:42 AM in Louisville (EST)
+    jobsSavedAt = Date.UTC(2026, 11, 10, 12, 42)
+  })
+  afterEach(() => {
+    jobsRestored = false
+    jobsPaused = false
+    jobsSavedAt = 0
+  })
+
+  it("lists the jobs and says when they were saved, instead of the can't-load alert", () => {
+    renderWithProviders(<MyDay />)
+    expect(screen.getByText('Pat Lee')).toBeInTheDocument()
+    expect(screen.getByText('No signal. Showing jobs saved at 7:42 AM')).toBeInTheDocument()
+    expect(screen.queryByText(/can't load today's jobs/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('says nothing about signal when online', () => {
+    jobsPaused = false
+    renderWithProviders(<MyDay />)
+    expect(screen.queryByText(/No signal/)).not.toBeInTheDocument()
+  })
+
+  it("asks for tomorrow's prefetch only once today's list is fresh from the server", () => {
+    prefetchOfflineWindowHook.mockClear()
+    renderWithProviders(<MyDay />)
+    expect(prefetchOfflineWindowHook).toHaveBeenLastCalledWith(jobs, false)
+    jobsPaused = false
+    prefetchOfflineWindowHook.mockClear()
+    renderWithProviders(<MyDay />)
+    expect(prefetchOfflineWindowHook).toHaveBeenLastCalledWith(jobs, true)
   })
 })
 

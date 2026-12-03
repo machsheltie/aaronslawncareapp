@@ -4,7 +4,11 @@ import { VitePWA } from 'vite-plugin-pwa'
 import path from 'path'
 
 // https://vitejs.dev/config/
+// One id per build: the phone's saved job data from an older build is dropped (offlineCache.ts, buster).
+const APP_BUILD = new Date().toISOString()
+
 export default defineConfig({
+  define: { __APP_BUILD__: JSON.stringify(APP_BUILD) },
   plugins: [
     react(),
     VitePWA({

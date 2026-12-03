@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useRainDayFlow } from '@/hooks/useRainDayFlow'
 import RainDayOutcome from '@/components/RainDayOutcome'
-import { useJobs, useUpdateJob, useConvertQuoteVisit, useRescheduleJob, SERVICE_TYPES, SERVICE_EQUIPMENT, parseServiceTypes, getServiceLabels } from '@/hooks/useJobs'
+import { useJobs, usePrefetchOfflineWindow, useUpdateJob, useConvertQuoteVisit, useRescheduleJob, SERVICE_TYPES, SERVICE_EQUIPMENT, parseServiceTypes, getServiceLabels } from '@/hooks/useJobs'
 import { useTodayReminders, useCompleteReminder } from '@/hooks/useReminders'
 import FollowUpForm from '@/components/FollowUpForm'
 import PaymentMethodModal from '@/components/payments/PaymentMethodModal'
@@ -25,6 +25,11 @@ function getToday() {
   return todayInLouisville()
 }
 
+/** '7:42 AM', in Louisville time, for the moment the saved jobs were last fetched. */
+function formatSavedTime(ms: number): string {
+  return new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'America/Louisville' })
+}
+
 type WorkflowState =
   | { step: 'idle' }
   | { step: 'in_progress'; jobId: string }
@@ -32,7 +37,10 @@ type WorkflowState =
   | { step: 'payment_method'; jobId: string; photoFile?: File }
 
 export default function MyDay() {
-  const { data: todayJobs, isLoading, isError: jobsFailed, isSuccess: jobsLoaded, isFetching: jobsFetching, refetch } = useJobs({ date: getToday() })
+  const { data: todayJobs, isLoading, isError: jobsFailed, isSuccess: jobsLoaded, isFetching: jobsFetching, fetchStatus: jobsFetchStatus, dataUpdatedAt: jobsSavedAt, refetch } = useJobs({ date: getToday() })
+  // Offline with a copy kept on the phone (alc-2rv): react-query pauses the refetch and keeps the restored rows.
+  const showingSavedJobs = !!todayJobs && jobsSavedAt > 0 && (jobsFetchStatus === 'paused' || !navigator.onLine)
+  usePrefetchOfflineWindow(todayJobs, jobsLoaded && !showingSavedJobs && !jobsFetching)
   const updateJob = useUpdateJob(FIELD_MUTATION)
   const generateJobs = useGenerateUpcomingJobs(FIELD_MUTATION)
   const skipWeek = useSkipWeek(FIELD_MUTATION)
@@ -291,6 +299,11 @@ export default function MyDay() {
             )}
           </div>
         </div>
+        {showingSavedJobs && (
+          <p role="status" className="mt-2 rounded-md bg-orange-50 border border-orange-200 px-3 py-2 text-sm text-orange-900">
+            No signal. Showing jobs saved at {formatSavedTime(jobsSavedAt)}
+          </p>
+        )}
         <div className="flex items-center gap-3 mt-2">
           <span className="text-sm font-medium text-gray-600">
             {completedCount}/{totalCount} jobs done

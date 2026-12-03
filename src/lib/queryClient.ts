@@ -1,4 +1,5 @@
 import { QueryClient } from '@tanstack/react-query'
+import { OFFLINE_CACHE_MAX_AGE_MS } from '@/lib/offlineCache'
 
 /**
  * Pass to a mutation hook on a field screen (My Day, Job detail, Jobs). The app has no offline queue,
@@ -12,7 +13,7 @@ export type MutationNetworkOptions = { networkMode?: 'online' | 'always' | 'offl
 export const FIELD_MUTATION: MutationNetworkOptions = { networkMode: 'always' }
 
 export function createQueryClient() {
-  return new QueryClient({
+  const client = new QueryClient({
     defaultOptions: {
       queries: {
         staleTime: 5 * 60 * 1000, // 5 minutes
@@ -22,4 +23,10 @@ export function createQueryClient() {
       },
     },
   })
+  // A restored query is thrown away once unused for its gcTime (5 minutes by default), so the families
+  // the phone keeps must outlive the persisted maxAge (alc-2rv).
+  for (const family of ['jobs', 'reminders', 'photos']) {
+    client.setQueryDefaults([family], { gcTime: OFFLINE_CACHE_MAX_AGE_MS })
+  }
+  return client
 }

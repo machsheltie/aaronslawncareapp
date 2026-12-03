@@ -6,7 +6,6 @@ let pending = 0
 
 vi.mock('@/hooks/useOnlineStatus', () => ({ useOnlineStatus: () => online }))
 vi.mock('@/lib/offlineDb', () => ({ getPendingCount: async () => pending }))
-vi.mock('@/lib/offlineSync', () => ({ syncOfflineQueue: async () => ({ synced: 0 }) }))
 vi.mock('@/components/providers/AuthProvider', () => ({
   useAuth: () => ({ user: { email: 'aaron@example.com' }, signOut: async () => {} }),
 }))

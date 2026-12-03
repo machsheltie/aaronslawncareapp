@@ -1,7 +1,9 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useEffect } from 'react'
+import { useQuery, useMutation, useQueryClient, queryOptions, type QueryClient } from '@tanstack/react-query'
 import { api, apiFetch, toApiError } from '@/lib/api'
 import type { MutationNetworkOptions } from '@/lib/queryClient'
 import { moveJobsToDate } from '@/lib/rainDay'
+import { addDays, todayInLouisville } from '@/lib/dates'
 import type { Database } from '@/types/supabase'
 
 type Job = Database['public']['Tables']['jobs']['Row']
@@ -31,9 +33,12 @@ export function getFullAddress(customer: JobWithCustomer['customers']): string {
   return parts.join(', ')
 }
 
-export function useJobs(filters?: { date?: string; status?: string; customerId?: string }) {
-  return useQuery({
-    queryKey: ['jobs', filters],
+export type JobFilters = { date?: string; status?: string; customerId?: string }
+
+/** The list query. Shared with the offline prefetch so both build the same key and fetch. */
+export function jobsQueryOptions(filters?: JobFilters) {
+  return queryOptions({
+    queryKey: ['jobs', filters] as const,
     queryFn: async () => {
       let query = api
         .from('jobs')
@@ -59,9 +64,14 @@ export function useJobs(filters?: { date?: string; status?: string; customerId?:
   })
 }
 
-export function useJob(id: string | undefined) {
-  return useQuery({
-    queryKey: ['jobs', id],
+export function useJobs(filters?: JobFilters) {
+  return useQuery(jobsQueryOptions(filters))
+}
+
+/** The single-job query (key ['jobs', id]). Shared with the offline prefetch. */
+export function jobQueryOptions(id: string | undefined) {
+  return queryOptions({
+    queryKey: ['jobs', id] as const,
     queryFn: async () => {
       if (!id) return null
       const { data, error } = await api
@@ -74,6 +84,40 @@ export function useJob(id: string | undefined) {
     },
     enabled: !!id,
   })
+}
+
+export function useJob(id: string | undefined) {
+  return useQuery(jobQueryOptions(id))
+}
+
+/**
+ * Put each listed job in the cache under ['jobs', id], unless a fetch already put one there, so a
+ * job opens with no signal. The list rows carry a superset of the detail query's columns.
+ */
+export function seedJobDetails(client: QueryClient, jobs: JobWithCustomer[]) {
+  for (const job of jobs) {
+    if (client.getQueryData(['jobs', job.id]) === undefined) client.setQueryData(['jobs', job.id], job)
+  }
+}
+
+/**
+ * After an online My Day load (alc-2rv): fetch tomorrow's list and make every listed job (today and
+ * tomorrow) openable with no signal. Never throws: with no signal tomorrow's list just stays out of
+ * the cache, and today's jobs are still seeded.
+ */
+export async function prefetchOfflineWindow(client: QueryClient, todayJobs: JobWithCustomer[]): Promise<void> {
+  const tomorrow = addDays(todayInLouisville(), 1)
+  const options = jobsQueryOptions({ date: tomorrow })
+  await client.prefetchQuery(options)
+  seedJobDetails(client, [...todayJobs, ...(client.getQueryData(options.queryKey) ?? [])])
+}
+
+/** Run the prefetch once today's list is fresh from the server (not restored from the phone). */
+export function usePrefetchOfflineWindow(todayJobs: JobWithCustomer[] | undefined, fresh: boolean) {
+  const client = useQueryClient()
+  useEffect(() => {
+    if (fresh && todayJobs) void prefetchOfflineWindow(client, todayJobs)
+  }, [client, fresh, todayJobs])
 }
 
 export function useCreateJob() {

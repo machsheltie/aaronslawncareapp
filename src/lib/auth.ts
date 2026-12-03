@@ -1,5 +1,6 @@
 // Cookie-session auth client for the Railway server.
 import { apiFetch, onUnauthenticated, toApiError } from '@/lib/api'
+import { clearPersistedCache } from '@/lib/offlineCache'
 
 export type AppUser = { id: string; email: string }
 
@@ -115,10 +116,16 @@ export async function signOut(): Promise<void> {
 
 const SIGN_OUT_FAILED = 'Could not sign out. Check your connection and try again.'
 
-/** Clear a query cache whenever the user becomes null, so the next login never sees stale data. */
+/**
+ * Clear the query cache, and the phone copy of it (alc-2rv), whenever the user becomes null
+ * (sign-out or a 401), so the next login on a shared phone never sees the last person's data.
+ */
 export function clearCacheOnSignOut(client: { clear(): void }): () => void {
   return onAuthStateChange((user) => {
-    if (!user) client.clear()
+    if (!user) {
+      client.clear()
+      void clearPersistedCache()
+    }
   })
 }
 

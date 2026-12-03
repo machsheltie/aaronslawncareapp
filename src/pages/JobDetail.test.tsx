@@ -1,5 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { screen } from '@testing-library/react'
+import { QueryClient, onlineManager } from '@tanstack/react-query'
 import userEvent from '@testing-library/user-event'
 import { Route, Routes } from 'react-router-dom'
 import type { JobWithCustomer } from '@/hooks/useJobs'
@@ -11,15 +12,19 @@ let updatePending = false
 const hookOptions: Record<string, unknown> = {}
 let job: JobWithCustomer | undefined
 let jobError: unknown = null
+let useRealJob = false
 const refetchJob = vi.fn()
 
-vi.mock('@/hooks/useJobs', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/hooks/useJobs')>()),
-  useJob: () => ({ data: job, isLoading: false, error: jobError, isError: jobError != null, isFetching: false, refetch: refetchJob }),
+vi.mock('@/hooks/useJobs', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/hooks/useJobs')>()
+  return {
+  ...original,
+  useJob: (id: string | undefined) => useRealJob ? original.useJob(id) : ({ data: job, isLoading: false, error: jobError, isError: jobError != null, isFetching: false, refetch: refetchJob }),
   useUpdateJob: (o?: unknown) => (hookOptions.update = o, { mutate: updateMutate, isPending: updatePending }),
   useDeleteJob: (o?: unknown) => (hookOptions.delete = o, { mutate: deleteMutate, isPending: false }),
   useRescheduleJob: (o?: unknown) => (hookOptions.reschedule = o, { mutate: rescheduleMutate, isPending: false }),
-}))
+  }
+})
 vi.mock('@/components/photos/JobPhotos', () => ({ default: () => null }))
 vi.mock('@/components/payments/PaymentForm', () => ({ default: () => null }))
 
@@ -27,6 +32,7 @@ import JobDetail from './JobDetail'
 import { renderWithProviders } from '@/test/render'
 import { ApiError } from '@/lib/api'
 import { FIELD_MUTATION } from '@/lib/queryClient'
+import { seedJobDetails } from '@/hooks/useJobs'
 
 function prospectVisit(status: string): JobWithCustomer {
   return {
@@ -263,5 +269,36 @@ describe('JobDetail mutations fail fast without signal (alc-9ii)', () => {
     job = prospectVisit('scheduled')
     renderDetail()
     expect(hookOptions).toEqual({ update: FIELD_MUTATION, delete: FIELD_MUTATION, reschedule: FIELD_MUTATION })
+  })
+})
+
+describe('JobDetail with no signal, from the phone copy saved by My Day', () => {
+  let client: QueryClient
+  beforeEach(() => {
+    useRealJob = true
+    onlineManager.setOnline(false)
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  })
+  afterEach(() => {
+    useRealJob = false
+    onlineManager.setOnline(true)
+    client.clear()
+  })
+
+  it('opens a job that My Day saved, with no request made', async () => {
+    const fetchSpy = vi.fn(async () => { throw new TypeError('Failed to fetch') })
+    vi.stubGlobal('fetch', fetchSpy)
+    seedJobDetails(client, [prospectVisit('scheduled')])
+    renderWithProviders(
+      <Routes>
+        <Route path="/jobs/:id" element={<JobDetail />} />
+      </Routes>,
+      { route: '/jobs/job-1', client },
+    )
+    expect((await screen.findAllByText(/Pat Lee/)).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/9 Elm St/).length).toBeGreaterThan(0)
+    expect(screen.queryByText(/not found|couldn't load/i)).not.toBeInTheDocument()
+    expect(fetchSpy).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
   })
 })

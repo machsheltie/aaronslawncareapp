@@ -1,8 +1,7 @@
-import { useEffect, useState, useRef } from 'react'
+import { useEffect, useState } from 'react'
 import { NavLink, Outlet } from 'react-router-dom'
 import { useAuth } from '@/components/providers/AuthProvider'
 import { useOnlineStatus } from '@/hooks/useOnlineStatus'
-import { syncOfflineQueue } from '@/lib/offlineSync'
 import { getPendingCount } from '@/lib/offlineDb'
 import { UpdateBanner } from './UpdateBanner'
 
@@ -18,7 +17,6 @@ export function AppLayout() {
   const { user, signOut } = useAuth()
   const isOnline = useOnlineStatus()
   const [pendingCount, setPendingCount] = useState(0)
-  const wasOffline = useRef(false)
   const [signOutError, setSignOutError] = useState<string | null>(null)
 
   const handleSignOut = async () => {
@@ -32,25 +30,11 @@ export function AppLayout() {
 
   // Check pending queue count periodically
   useEffect(() => {
-    const check = () => getPendingCount().then(setPendingCount)
+    const check = () => getPendingCount().then(setPendingCount, () => {})
     check()
     const interval = setInterval(check, 5000)
     return () => clearInterval(interval)
   }, [])
-
-  // Auto-sync when coming back online
-  useEffect(() => {
-    if (!isOnline) {
-      wasOffline.current = true
-      return
-    }
-    if (wasOffline.current) {
-      wasOffline.current = false
-      syncOfflineQueue().then(({ synced }) => {
-        if (synced > 0) getPendingCount().then(setPendingCount)
-      })
-    }
-  }, [isOnline])
 
   return (
     <div className="min-h-screen bg-gray-50">
