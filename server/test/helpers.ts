@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import { PGlite } from '@electric-sql/pglite';
 import { PG_TYPE_PARSERS, type Db, type TxDb } from '../src/db.ts';
 import { runMigrations } from '../src/migrate.ts';
+import './memoryGuard.ts'; // alc-3a2: fail a test once the process passes its rss budget
 
 // Same result shapes as createPgDb: date as 'YYYY-MM-DD', numeric and int8 as numbers.
 const options = { parsers: PG_TYPE_PARSERS as Record<number, (value: string) => unknown> };
