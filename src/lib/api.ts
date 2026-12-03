@@ -227,7 +227,8 @@ const FUNCTION_ROUTES: Record<string, string> = {
   'create-payment-intent': '/api/stripe/create-payment-intent',
   'send-invoice-sms': '/api/stripe/send-invoice',
   'record-payment': '/api/stripe/record-payment',
-  'delete-invoice': '/api/stripe/delete-invoice'
+  'delete-invoice': '/api/stripe/delete-invoice',
+  'record-refund': '/api/stripe/record-refund'
 }
 
 function asError(e: unknown): Error {

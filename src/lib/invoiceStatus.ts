@@ -30,3 +30,12 @@ export function isOverdue(
 ): boolean {
   return canTakePayment(invoice.payment_status) && invoice.due_date.slice(0, 10) < todayYmd
 }
+
+/**
+ * alc-dfl: part of the total was already paid through Stripe (an underpaid card or bank payment),
+ * and the rest is still owed. Only Mark Paid takes the rest: a new card payment or texted link
+ * would charge the whole total again.
+ */
+export function isPartPaid(invoice: { payment_status: string; amount_paid: number | null }): boolean {
+  return canTakePayment(invoice.payment_status) && Number(invoice.amount_paid ?? 0) > 0
+}

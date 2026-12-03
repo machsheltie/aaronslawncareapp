@@ -21,6 +21,8 @@ const state = vi.hoisted(() => ({
   confirmResult: {} as Record<string, unknown>,
   // alc-yk8 round 2: when set, confirmPayment waits for it (Stripe still processing).
   confirmGate: null as null | Promise<void>,
+  // alc-dfl: what the server does to the invoice on a successful call (the page then refetches it).
+  onInvoke: null as null | ((name: string, body: unknown) => void),
 }))
 
 vi.mock('@/lib/api', () => {
@@ -56,6 +58,7 @@ vi.mock('@/lib/api', () => {
             const res = new Response(JSON.stringify(reply.body), { status: reply.status })
             return { data: null, error: Object.assign(new Error('Request failed'), { context: res }) }
           }
+          state.onInvoke?.(name, opts.body)
           return { data: reply.body, error: null }
         },
       },
@@ -123,10 +126,136 @@ beforeEach(() => {
   state.invoiceReads = 0
   state.confirmResult = {}
   state.confirmGate = null
+  state.onInvoke = null
 })
 
 afterEach(() => {
   vi.useRealTimers()
+})
+
+describe('InvoiceDetail underpaid invoice: record the rest in cash (alc-dfl)', () => {
+  const UNDERPAID = {
+    amount_paid: 50,
+    payment_conflict: 'underpaid',
+    payment_conflict_note: '2026-12-02: Stripe invoice in_texted paid $50.00, less than the $80.00 total. Not marked paid; review needed.',
+  }
+
+  it('Mark Paid shows what Stripe collected and the remaining balance, records it as cash, and the invoice becomes paid in full', async () => {
+    const user = userEvent.setup()
+    state.invoice = invoice(UNDERPAID)
+    // The server's record-payment: amount_paid becomes the total and the underpaid flag clears.
+    state.onInvoke = (name) => {
+      if (name !== 'record-payment') return
+      state.invoice = invoice({
+        payment_status: 'paid',
+        payment_method: 'cash',
+        paid_at: '2026-12-02T15:00:00Z',
+        amount_paid: 80,
+        payment_conflict: null,
+        payment_conflict_note: `${UNDERPAID.payment_conflict_note}\n2026-12-02: Remaining $30.00 paid by cash. With $50.00 paid through Stripe, the $80.00 total is paid.`,
+      })
+    }
+    renderPage()
+    // Before: $50.00 paid of $80.00.
+    expect(await screen.findByText('$50.00')).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Mark Paid' }))
+    expect(screen.getByText('How was this invoice paid?')).toBeVisible()
+    expect(screen.getByText(/\$50\.00 of the \$80\.00 total was already paid through Stripe/)).toBeVisible()
+    expect(screen.getByText(/Remaining balance: \$30\.00/)).toBeVisible()
+    await user.click(screen.getByRole('button', { name: /Cash/ }))
+
+    await waitFor(() => expect(screen.queryByText('How was this invoice paid?')).not.toBeInTheDocument())
+    expect(state.invoke).toEqual([{ name: 'record-payment', body: { invoiceId: ID, paymentMethod: 'cash' } }])
+    // After: paid, and the amount paid is the whole total.
+    expect(await screen.findByText('Paid')).toBeVisible()
+    expect(screen.getByText('Amount Paid').nextElementSibling).toHaveTextContent('$80.00')
+    expect(screen.queryByText('Stripe payment below the invoice total, review needed')).not.toBeInTheDocument()
+    expect(state.writes).toEqual([])
+  })
+
+  it('an invoice part paid through Stripe offers Mark Paid only, not Text Invoice or Collect Payment for the full total', async () => {
+    state.invoice = invoice(UNDERPAID)
+    renderPage()
+    expect(await screen.findByRole('button', { name: 'Mark Paid' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: /Text Invoice/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Collect Payment/ })).not.toBeInTheDocument()
+  })
+
+  it('Mark Paid on an invoice with nothing paid yet shows no remaining-balance line', async () => {
+    const user = userEvent.setup()
+    state.invoice = invoice()
+    renderPage()
+    await user.click(await screen.findByRole('button', { name: 'Mark Paid' }))
+    expect(screen.queryByText(/Remaining balance/)).not.toBeInTheDocument()
+  })
+})
+
+describe("InvoiceDetail 'Refund recorded' (alc-dfl)", () => {
+  const PAID_TWICE = {
+    payment_status: 'paid',
+    payment_method: 'cash',
+    paid_at: '2026-11-28T15:00:00Z',
+    amount_paid: 80,
+    payment_conflict: 'paid_twice',
+    payment_conflict_note: '2026-12-02: Stripe invoice in_texted paid $80.00 by card, but this invoice was already paid by cash. Refund needed.',
+  }
+
+  it('records the refund with a note through the server, and the paid-twice banner goes away', async () => {
+    const user = userEvent.setup()
+    state.invoice = invoice(PAID_TWICE)
+    state.onInvoke = (name, body) => {
+      if (name !== 'record-refund') return
+      state.invoice = invoice({
+        ...PAID_TWICE,
+        payment_conflict: null,
+        payment_conflict_note: `${PAID_TWICE.payment_conflict_note}\n2026-12-02: Refund recorded. ${(body as { note: string }).note}`,
+      })
+    }
+    renderPage()
+    const alert = await screen.findByRole('alert')
+    await user.click(within(alert).getByRole('button', { name: 'Refund recorded' }))
+    await user.type(within(alert).getByLabelText(/How was it refunded/), 'Refunded the card payment in Stripe')
+    await user.click(within(alert).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(screen.queryByText('Paid twice, refund needed')).not.toBeInTheDocument())
+    expect(state.invoke).toEqual([{ name: 'record-refund', body: { invoiceId: ID, note: 'Refunded the card payment in Stripe' } }])
+    expect(state.writes).toEqual([])
+  })
+
+  it("shows the server's error and keeps the banner when the refund cannot be recorded", async () => {
+    const user = userEvent.setup()
+    state.invoice = invoice(PAID_TWICE)
+    state.invokeReply = { status: 409, body: { error: 'This invoice is not flagged as paid twice, so there is no refund to record.' } }
+    renderPage()
+    const alert = await screen.findByRole('alert')
+    await user.click(within(alert).getByRole('button', { name: 'Refund recorded' }))
+    await user.click(within(alert).getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText('This invoice is not flagged as paid twice, so there is no refund to record.')).toBeVisible()
+    expect(screen.getByText('Paid twice, refund needed')).toBeVisible()
+    expect(state.invoke).toEqual([{ name: 'record-refund', body: { invoiceId: ID, note: '' } }])
+  })
+
+  it('Cancel closes the form without calling the server', async () => {
+    const user = userEvent.setup()
+    state.invoice = invoice(PAID_TWICE)
+    renderPage()
+    const alert = await screen.findByRole('alert')
+    await user.click(within(alert).getByRole('button', { name: 'Refund recorded' }))
+    await user.click(within(alert).getByRole('button', { name: 'Cancel' }))
+    expect(within(alert).queryByLabelText(/How was it refunded/)).not.toBeInTheDocument()
+    expect(state.invoke).toEqual([])
+  })
+
+  it('offers no Refund recorded action for an underpaid or open-link flag', async () => {
+    for (const flag of ['underpaid', 'link_open']) {
+      state.invoice = invoice({ payment_conflict: flag, payment_conflict_note: 'x' })
+      const { unmount } = renderPage()
+      await screen.findByRole('alert')
+      expect(screen.queryByRole('button', { name: 'Refund recorded' })).not.toBeInTheDocument()
+      unmount()
+    }
+  })
 })
 
 describe('InvoiceDetail payment conflict (alc-a3h)', () => {

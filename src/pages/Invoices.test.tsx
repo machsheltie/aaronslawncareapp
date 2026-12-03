@@ -8,6 +8,8 @@ import userEvent from '@testing-library/user-event'
 const state = vi.hoisted(() => ({
   invoices: [] as Array<Record<string, unknown>>,
   queries: [] as Array<Record<string, unknown>>,
+  // alc-dfl: the unfiltered query (the summary's) fails.
+  failUnfiltered: false,
 }))
 
 vi.mock('@/lib/api', () => {
@@ -23,6 +25,9 @@ vi.mock('@/lib/api', () => {
     }
     b.then = (ok: (v: unknown) => unknown, bad?: (e: unknown) => unknown) => {
       state.queries.push({ ...eq })
+      if (state.failUnfiltered && Object.keys(eq).length === 0) {
+        return Promise.resolve({ data: null, error: new Error('Database unavailable') }).then(ok, bad)
+      }
       const rows = state.invoices.filter((r) => Object.entries(eq).every(([k, v]) => r[k] === v))
       return Promise.resolve({ data: rows, error: null }).then(ok, bad)
     }
@@ -65,6 +70,7 @@ function summary(label: 'Outstanding' | 'Collected'): string {
 }
 
 beforeEach(() => {
+  state.failUnfiltered = false
   state.queries = []
   state.invoices = [inv(1, 'unpaid', 40), inv(2, 'failed', 30), inv(3, 'processing', 20), inv(4, 'paid', 100)]
 })
@@ -116,5 +122,32 @@ describe('Invoices list (alc-1ev)', () => {
     await waitFor(() => expect(screen.queryByText('INV-20261202-004')).not.toBeInTheDocument())
     expect(summary('Outstanding')).toBe('$90.00')
     expect(summary('Collected')).toBe('$100.00')
+  })
+})
+
+describe('Invoices list flags and summary errors (alc-dfl)', () => {
+  it('every payment flag shows a badge on its row, not only on the invoice page', async () => {
+    state.invoices = [
+      { ...inv(1, 'paid', 80), payment_conflict: 'paid_twice' },
+      { ...inv(2, 'paid', 80), payment_conflict: 'link_open' },
+      { ...inv(3, 'unpaid', 80), payment_conflict: 'underpaid', amount_paid: 50 },
+      inv(4, 'unpaid', 80),
+    ]
+    renderWithProviders(<Invoices />)
+    await screen.findByText('INV-20261202-001')
+    expect(within(row('INV-20261202-001')).getByText('Refund needed')).toBeVisible()
+    expect(within(row('INV-20261202-002')).getByText('Link still open')).toBeVisible()
+    expect(within(row('INV-20261202-003')).getByText('Part paid')).toBeVisible()
+    for (const label of ['Refund needed', 'Link still open', 'Part paid']) {
+      expect(within(row('INV-20261202-004')).queryByText(label)).not.toBeInTheDocument()
+    }
+  })
+
+  it('a summary that could not load says so instead of showing $0.00', async () => {
+    state.failUnfiltered = true
+    renderWithProviders(<Invoices />)
+    expect(await screen.findByText(/Could not load the invoice totals/)).toBeVisible()
+    expect(summary('Outstanding')).toBe('—')
+    expect(summary('Collected')).toBe('—')
   })
 })

@@ -9,6 +9,12 @@ type Props = {
   invoiceId: string
   invoiceNumber?: string
   onSuccess?: () => void
+  /**
+   * alc-dfl: the invoice total and what Stripe already collected on it (an underpaid payment).
+   * When part is paid, the dialog shows the remaining balance this payment settles.
+   */
+  total?: number
+  amountPaid?: number | null
 }
 
 const METHODS: Array<{ value: PaymentMethod; label: string; emoji: string }> = [
@@ -18,7 +24,9 @@ const METHODS: Array<{ value: PaymentMethod; label: string; emoji: string }> = [
   { value: 'credit_card', label: 'Credit Card', emoji: '💳' },
 ]
 
-export default function MarkPaidModal({ isOpen, onClose, invoiceId, invoiceNumber, onSuccess }: Props) {
+const money = (cents: number) => `$${(cents / 100).toFixed(2)}`
+
+export default function MarkPaidModal({ isOpen, onClose, invoiceId, invoiceNumber, onSuccess, total, amountPaid }: Props) {
   const recordPayment = useRecordPayment()
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState<PaymentMethod | null>(null)
@@ -40,6 +48,10 @@ export default function MarkPaidModal({ isOpen, onClose, invoiceId, invoiceNumbe
   }
 
   const disabled = pending !== null
+  // In cents, so the two amounts always add up to the total.
+  const totalCents = Math.round(Number(total ?? 0) * 100)
+  const paidCents = Math.round(Number(amountPaid ?? 0) * 100)
+  const partPaid = total !== undefined && paidCents > 0 && paidCents < totalCents
 
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 px-4">
@@ -59,6 +71,15 @@ export default function MarkPaidModal({ isOpen, onClose, invoiceId, invoiceNumbe
         </div>
 
         <p className="text-sm text-gray-500 mb-4">How was this invoice paid?</p>
+
+        {partPaid && (
+          <div className="mb-4 bg-yellow-50 border border-yellow-200 text-yellow-900 px-3 py-2 rounded-md text-sm">
+            <p>
+              {money(paidCents)} of the {money(totalCents)} total was already paid through Stripe.
+            </p>
+            <p className="mt-1 font-semibold">Remaining balance: {money(totalCents - paidCents)}</p>
+          </div>
+        )}
 
         {error && (
           <div className="mb-3 bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded-md text-sm">

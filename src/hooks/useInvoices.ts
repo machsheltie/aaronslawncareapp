@@ -188,6 +188,25 @@ export function useRecordPayment() {
   })
 }
 
+export const RECORD_REFUND_FALLBACK = 'Could not record the refund. Please try again.'
+
+/**
+ * alc-dfl: Stacey refunded a payment the webhook flagged as paid twice. The server clears the flag
+ * and keeps a dated line with her note; the invoice's payment record is not changed.
+ */
+export function useRecordRefund() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async ({ id, note }: { id: string; note: string }) => {
+      await invokeInvoiceRoute('record-refund', { invoiceId: id, note }, RECORD_REFUND_FALLBACK)
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['invoices'] })
+    },
+  })
+}
+
 export type CreateStripeInvoiceInput =
   | {
       invoiceId: string

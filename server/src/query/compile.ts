@@ -299,6 +299,31 @@ function matchesBulkRule(rule: BulkUpdateRule, table: string, values: Record<str
   );
 }
 
+// alc-dfl: an invoice's payment state changes only through the payment routes (record-payment,
+// delete-invoice, record-refund, create-payment-intent, send-invoice) and the Stripe webhook. They
+// void the Stripe invoice texted to the customer first, so it cannot be paid a second time; an
+// update through /api/query would skip that. The app never writes these columns itself.
+export const SERVER_OWNED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  invoices: [
+    'payment_status',
+    'payment_method',
+    'amount_paid',
+    'paid_at',
+    'stripe_payment_intent_id',
+    'stripe_payment_status',
+    'stripe_invoice_id',
+    'stripe_invoice_url',
+    'payment_conflict',
+    'payment_conflict_note',
+  ],
+};
+
+function refuseServerOwned(table: string, values: Record<string, unknown>): void {
+  const owned = own(SERVER_OWNED_COLUMNS, table);
+  const hit = owned && Object.keys(values).find((k) => owned.includes(k));
+  if (hit) fail('COLUMN_NOT_WRITABLE', `${table}.${hit} changes only through the payment routes`);
+}
+
 function compileMutation(q: Record<string, unknown>, schema: Schema, table: string, p: Params): CompiledQuery {
   const t = tableIdent(schema, table);
   // Absent, empty arrays and head:false are tolerated so a client builder can always send them.
@@ -335,6 +360,7 @@ function compileMutation(q: Record<string, unknown>, schema: Schema, table: stri
   if (q.action === 'update') {
     if (!isObject(q.values) || Object.keys(q.values).length === 0) fail('BAD_VALUES', 'update needs one non-empty object');
     const values = q.values as Record<string, unknown>;
+    refuseServerOwned(table, values);
     const sets = Object.keys(values).map((k) => `${col(schema, table, k)} = ${p.add(bindValue(schema, table, k, values[k]))}`);
     if (!hasFilters) fail('MISSING_FILTER', 'update requires at least one filter');
     const filters = q.filters as unknown[];

@@ -60,6 +60,9 @@ const IN_PROGRESS = new Set(['processing', 'requires_action', 'succeeded']);
 // Statuses Stripe lets us cancel; a superseded stored intent in one of these is cancelled.
 const CANCELABLE = new Set(['requires_payment_method', 'requires_confirmation', 'requires_capture']);
 const IN_PROGRESS_ERROR = 'A payment for this invoice is already in progress';
+const ALREADY_PAID_BY_LINK = 'The customer already paid this invoice through the texted payment link.';
+// alc-dfl: an invoice part paid through Stripe (an underpaid payment) takes the rest only by Mark Paid.
+const PART_PAID_ERROR = 'Part of this invoice was already paid through Stripe. Record the rest with Mark Paid.';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Supabase answered a non-uuid id with a query error, which the functions treated as "not found".
@@ -220,14 +223,21 @@ export function registerStripeRoutes(
           invoice_number: string;
           payment_status: string;
           stripe_payment_intent_id: string | null;
-        }>('select total, invoice_number, payment_status, stripe_payment_intent_id from invoices where id = $1', [
-          invoiceId,
-        ]);
+          stripe_invoice_id: string | null;
+          amount_paid: number | null;
+        }>(
+          `select total, invoice_number, payment_status, stripe_payment_intent_id, stripe_invoice_id, amount_paid
+           from invoices where id = $1`,
+          [invoiceId],
+        );
         const invoice = rows[0];
         if (!invoice) return fail(404, 'Invoice not found');
         if (invoice.payment_status === 'paid') return fail(400, 'Invoice already paid');
         // An ACH debit can sit in processing for days; a second intent would charge twice.
         if (invoice.payment_status === 'processing') return fail(409, 'A payment for this invoice is already processing');
+        // alc-dfl: an intent charges the whole total, so an invoice part paid through Stripe (an
+        // underpaid payment) would be paid twice over. The rest is recorded with Mark Paid.
+        if (Number(invoice.amount_paid ?? 0) > 0) return fail(409, PART_PAID_ERROR);
         // The stored intent may be further along than the webhook has told us. If Stripe does not
         // know the id (resource_missing: e.g. an imported id from another Stripe mode or account),
         // it counts as no stored intent; any other retrieve failure fails closed with a 500 rather
@@ -247,6 +257,13 @@ export function registerStripeRoutes(
           supersededStatus = current?.status ?? null;
         }
 
+        // alc-dfl: the Stripe invoice texted to the customer is voided before the intent exists, so the
+        // customer cannot pay both. If it cannot be voided (Stripe unreachable), no intent is created.
+        // If the customer already paid it, there is nothing left to charge.
+        const voided = await voidTextedInvoice('create-payment-intent', invoiceId, invoice.stripe_invoice_id);
+        if (typeof voided === 'object') return voided;
+        if (voided === 'paid') return fail(409, `${ALREADY_PAID_BY_LINK} No card or bank payment was started.`);
+
         const amount = Math.round(Number(invoice.total) * 100); // cents
         const methodType = (paymentMethodType || 'card') as string;
         const paymentIntent = await stripe.paymentIntents.create({
@@ -263,10 +280,12 @@ export function registerStripeRoutes(
             : {}),
         });
 
-        // The checks above ran before two Stripe round-trips, so they are repeated in the UPDATE: the
+        // The checks above ran before several Stripe round-trips, so they are repeated in the UPDATE: the
         // invoice must still be unpaid, not processing, and hold the intent read above. Otherwise a
         // webhook (the stored intent paid in another tab) or a concurrent create got there first, and
-        // this intent is cancelled rather than handed out.
+        // this intent is cancelled rather than handed out. It must also still hold the texted Stripe
+        // invoice just voided (alc-dfl), and nothing may have been paid on it meanwhile: a send may
+        // have texted a new payable one, or a short payment may have come in.
         // Unlike the function, a failure to store the intent id is fatal: the client must not get a
         // secret for an intent the invoice does not know about.
         let stored: number;
@@ -275,8 +294,9 @@ export function registerStripeRoutes(
             `update invoices set stripe_payment_intent_id = $1, stripe_payment_status = $2
              where id = $3 and payment_status not in ('paid', 'processing')
                and stripe_payment_intent_id is not distinct from $4
+               and stripe_invoice_id is not distinct from $5 and coalesce(amount_paid, 0) = 0
              returning id`,
-            [paymentIntent.id, paymentIntent.status, invoiceId, storedId],
+            [paymentIntent.id, paymentIntent.status, invoiceId, storedId, invoice.stripe_invoice_id],
           );
           stored = rows.length;
         } catch (err) {
@@ -693,15 +713,34 @@ export function registerStripeRoutes(
   const MANUAL_METHODS = new Set(['cash', 'check', 'ach', 'credit_card']);
   const VOID_FAILED = 'Could not cancel the payment link texted for this invoice, so nothing was changed. Please try again.';
 
-  type ManagedInvoice = { payment_status: string; stripe_invoice_id: string | null; deleted_at: Date | null };
+  type ManagedInvoice = {
+    payment_status: string;
+    stripe_invoice_id: string | null;
+    deleted_at: Date | null;
+    total: number;
+    amount_paid: number | null;
+    payment_conflict: string | null;
+    payment_conflict_note: string | null;
+  };
 
   async function loadInvoice(invoiceId: string): Promise<ManagedInvoice | undefined> {
     const { rows } = await db.query<ManagedInvoice>(
-      'select payment_status, stripe_invoice_id, deleted_at from invoices where id = $1',
+      `select payment_status, stripe_invoice_id, deleted_at, total, amount_paid, payment_conflict, payment_conflict_note
+       from invoices where id = $1`,
       [invoiceId],
     );
     return rows[0];
   }
+
+  const cents = (amount: number | null | undefined) => Math.round(Number(amount ?? 0) * 100);
+
+  // alc-dfl: the texted Stripe invoice is paid, but for less than the total, and the webhook has
+  // recorded it (flagged underpaid, its amount in amount_paid). That payment is not a second one:
+  // the rest of the total can still be recorded.
+  const shortPaymentRecorded = (invoice: ManagedInvoice): boolean =>
+    invoice.payment_conflict === 'underpaid' &&
+    Boolean(invoice.stripe_invoice_id) &&
+    (invoice.payment_conflict_note ?? '').includes(paidKey(invoice.stripe_invoice_id!));
 
   // Voids the invoice's texted Stripe invoice, if it has one. A Reply means stop and send it.
   async function voidTextedInvoice(
@@ -773,20 +812,39 @@ export function registerStripeRoutes(
 
       const voided = await voidTextedInvoice('record-payment', invoiceId, invoice.stripe_invoice_id);
       if (typeof voided === 'object') return voided;
-      if (voided === 'paid') {
-        return fail(409, 'The customer already paid this invoice through the texted payment link. Nothing was recorded.');
+      if (voided === 'paid' && !shortPaymentRecorded(invoice)) {
+        return fail(409, `${ALREADY_PAID_BY_LINK} Nothing was recorded.`);
+      }
+
+      // alc-dfl: part of the total was already paid through Stripe (an underpaid payment). This
+      // payment is the rest: amount_paid becomes the total, a note line records the split, and the
+      // underpaid flag is cleared now that the invoice is paid.
+      const totalCents = cents(invoice.total);
+      const stripeCents = cents(invoice.amount_paid);
+      const params: unknown[] = [invoiceId, paymentMethod, now().toISOString(), invoice.stripe_invoice_id, invoice.amount_paid];
+      let settle = '';
+      if (stripeCents > 0) {
+        params.push(
+          `${todayInLouisville(now())}: Remaining ${dollars(totalCents - stripeCents)} paid by ${METHOD_LABELS[paymentMethod]}. ` +
+            `With ${dollars(stripeCents)} paid through Stripe, the ${dollars(totalCents)} total is paid.`,
+        );
+        settle = `, payment_conflict_note = ${appendNote(`$${params.length}`)}`;
+      }
+      if (stripeCents > 0 || invoice.payment_conflict === 'underpaid') {
+        settle += `, payment_conflict = case when payment_conflict = 'underpaid' then null else payment_conflict end`;
       }
 
       // The state checked above is repeated in the UPDATE: a webhook may have settled the invoice
-      // while Stripe was being called, and its record wins. The Stripe invoice must also be the one
-      // just voided or deleted (alc-dud): a send may have saved a new one meanwhile, which this
-      // request never saw, and marking the row paid would leave that one payable.
+      // (or recorded another short payment) while Stripe was being called, and its record wins. The
+      // Stripe invoice must also be the one just voided or deleted (alc-dud): a send may have saved a
+      // new one meanwhile, which this request never saw, and marking the row paid would leave that
+      // one payable.
       const { rows } = await db.query(
-        `update invoices set payment_status = 'paid', payment_method = $2, paid_at = $3, amount_paid = total
+        `update invoices set payment_status = 'paid', payment_method = $2, paid_at = $3, amount_paid = total${settle}
          where id = $1 and payment_status in ('unpaid', 'failed') and deleted_at is null
-           and stripe_invoice_id is not distinct from $4
+           and stripe_invoice_id is not distinct from $4 and amount_paid is not distinct from $5
          returning id`,
-        [invoiceId, paymentMethod, now().toISOString(), invoice.stripe_invoice_id],
+        params,
       );
       if (rows.length === 0) {
         return fail(409, 'This invoice changed while the payment was being recorded. Reload and check it.');
@@ -827,6 +885,41 @@ export function registerStripeRoutes(
         return fail(409, 'This invoice changed while it was being deleted. Reload and check it.');
       }
       return { status: 200, json: { success: true, invoiceId, stripe_invoice: voided } };
+    },
+    { auth: true },
+  );
+
+  // ---------- record-refund (alc-dfl) ----------
+  // Stacey refunded a duplicate payment (in Stripe, or by hand). This clears the paid-twice flag and
+  // adds a dated line, with her note, to payment_conflict_note. The earlier lines stay: they are the
+  // history, and a re-delivered Stripe event that names the same payment still finds its line and
+  // does not raise the flag again. The invoice's own payment record is not changed. No Stripe call.
+  const REFUND_NOTE_MAX = 500;
+
+  r.add(
+    'POST',
+    '/api/stripe/record-refund',
+    async (ctx) => {
+      const { invoiceId, note } = isObject(ctx.body) ? ctx.body : {};
+      if (!invoiceId) return fail(400, 'invoiceId is required');
+      if (note !== undefined && note !== null && typeof note !== 'string') return fail(400, 'note must be text');
+      // One line per entry in the note column, so the note is kept on one line.
+      const text = typeof note === 'string' ? note.replace(/\s+/g, ' ').trim() : '';
+      if (text.length > REFUND_NOTE_MAX) return fail(400, `note must be at most ${REFUND_NOTE_MAX} characters`);
+      if (!isUuid(invoiceId)) return fail(404, 'Invoice not found');
+
+      const line = `${todayInLouisville(now())}: Refund recorded.${text ? ` ${text}` : ''}`;
+      const { rows } = await db.query(
+        `update invoices set payment_conflict = null, payment_conflict_note = ${appendNote('$2')}
+         where id = $1 and payment_conflict = 'paid_twice'
+         returning id`,
+        [invoiceId, line],
+      );
+      if (rows.length === 0) {
+        if (!(await loadInvoice(invoiceId))) return fail(404, 'Invoice not found');
+        return fail(409, 'This invoice is not flagged as paid twice, so there is no refund to record.');
+      }
+      return { status: 200, json: { success: true, invoiceId } };
     },
     { auth: true },
   );
@@ -902,7 +995,9 @@ export function registerStripeRoutes(
   };
   // link_open (alc-0xd): the payment settled the invoice but its texted Stripe invoice could not be
   // voided. Ranked for the one kind the row shows: paid_twice > link_open > underpaid.
-  type Conflict = { kind: 'paid_twice' | 'underpaid' | 'link_open'; note: string };
+  // paidCents (alc-dfl): an underpaid payment's amount, added to amount_paid so the rest can be
+  // recorded in cash (record-payment) and the amounts add up.
+  type Conflict = { kind: 'paid_twice' | 'underpaid' | 'link_open'; note: string; paidCents?: number };
 
   const METHOD_LABELS: Record<string, string> = { cash: 'cash', check: 'check', credit_card: 'card', ach: 'bank transfer' };
   const dollars = (cents: number) => `$${(cents / 100).toFixed(2)}`;
@@ -936,13 +1031,19 @@ export function registerStripeRoutes(
     }
     const totalCents = Math.round(Number(row.total) * 100);
     if (p.cents < totalCents) {
-      return { kind: 'underpaid', note: `${paid}, less than the ${dollars(totalCents)} total. Not marked paid; review needed.` };
+      return {
+        kind: 'underpaid',
+        note: `${paid}, less than the ${dollars(totalCents)} total. Not marked paid; review needed.`,
+        paidCents: p.cents,
+      };
     }
     return null;
   }
 
   // Adds one dated note line per conflict; a line whose note already holds `key` is not added again
   // (a re-delivered event adds nothing). The row keeps the higher-ranked kind (see Conflict).
+  // An underpaid payment's amount is added to amount_paid in the same guarded statement, so a
+  // re-delivered event never counts it twice, and only while the invoice is still owed.
   async function recordConflict(invoiceId: string, conflict: Conflict, key: string): Promise<void> {
     const line = `${todayInLouisville(now())}: ${conflict.note}`;
     await db.query(
@@ -952,11 +1053,19 @@ export function registerStripeRoutes(
                 >= array_position(array['underpaid', 'link_open', 'paid_twice'], $2::text)
              then payment_conflict else $2 end,
          payment_conflict_note = case when coalesce(payment_conflict_note, '') = '' then $3
-                                      else payment_conflict_note || E'\\n' || $3 end
+                                      else payment_conflict_note || E'\\n' || $3 end,
+         amount_paid = case
+           when $5::int > 0 and payment_status in ('unpaid', 'failed', 'processing') and deleted_at is null
+             then coalesce(amount_paid, 0) + $5::int / 100.0
+           else amount_paid end
        where id = $1 and strpos(coalesce(payment_conflict_note, ''), $4) = 0`,
-      [invoiceId, conflict.kind, line, key],
+      [invoiceId, conflict.kind, line, key, conflict.paidCents ?? 0],
     );
   }
+
+  // alc-dfl: appends one dated line to payment_conflict_note.
+  const appendNote = (param: string) =>
+    `case when coalesce(payment_conflict_note, '') = '' then ${param} else payment_conflict_note || E'\\n' || ${param} end`;
   const paidKey = (ref: string) => ` ${ref} paid `;
 
   // ---------- alc-0xd: a payment the webhook records voids the texted Stripe invoice ----------
@@ -997,7 +1106,16 @@ export function registerStripeRoutes(
     } else if (outcome === 'paid') {
       // The customer paid the texted link as well; its invoice.paid event flags the invoice paid twice.
       console.warn(`stripe webhook ${type}: texted Stripe invoice ${stripeInvoiceId} is paid too (invoice ${invoiceId}, ${ref})`);
+      return;
     }
+    // alc-dfl: the texted link can no longer be paid, so a link_open flag for it (an earlier void
+    // that failed) is cleared, with a note line. Any other flag (paid_twice) stays.
+    const done = outcome === 'voided' || outcome === 'already_void' ? 'is now void' : 'can no longer be paid';
+    await db.query(
+      `update invoices set payment_conflict = null, payment_conflict_note = ${appendNote('$3')}
+       where id = $1 and stripe_invoice_id = $2 and payment_conflict = 'link_open'`,
+      [invoiceId, stripeInvoiceId, `${todayInLouisville(now())}: Texted Stripe invoice ${stripeInvoiceId} ${done}.`],
+    );
   }
 
   // invoice.paid and checkout.session.completed: pay a payable invoice the payment covers, else

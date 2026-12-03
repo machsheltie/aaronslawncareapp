@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
-import { useInvoice, useDeleteInvoice, useCreateStripeInvoice, PAYMENT_STATUS_OPTIONS } from '@/hooks/useInvoices'
+import { useInvoice, useDeleteInvoice, useCreateStripeInvoice, useRecordRefund, PAYMENT_STATUS_OPTIONS } from '@/hooks/useInvoices'
 import PaymentForm, { type PaymentResultStatus } from '@/components/payments/PaymentForm'
 import MarkPaidModal from '@/components/payments/MarkPaidModal'
 import { useQueryClient } from '@tanstack/react-query'
 import { downloadInvoicePdf } from '@/lib/generateInvoicePdf'
 import { normalizeToE164 } from '@/lib/phone'
 import { formatDate } from '@/lib/dates'
-import { canTakePayment, isOverdue } from '@/lib/invoiceStatus'
+import { canTakePayment, isOverdue, isPartPaid } from '@/lib/invoiceStatus'
 
 // alc-yk8: after a card or bank payment taken here, the invoice only changes once Stripe's webhook
 // lands. From the moment Pay is pressed the page itself (not only the popup) waits: it hides every
@@ -142,6 +142,9 @@ export default function InvoiceDetail() {
   const awaitingStripe = afterPayment !== null && stillPayable
   // Unpaid, or the last card or bank payment failed (alc-1ev). Not while a bank payment is clearing.
   const payable = canTakePayment(invoice.payment_status) && !awaitingStripe
+  // alc-dfl: part already paid through Stripe. Only Mark Paid takes the rest; a texted link or a card
+  // payment would charge the whole total again (the server refuses the card payment too).
+  const chargeable = payable && !isPartPaid(invoice)
 
   return (
     <div className="max-w-2xl mx-auto">
@@ -194,7 +197,9 @@ export default function InvoiceDetail() {
         </p>
       )}
 
-      {invoice.payment_conflict && <PaymentConflict kind={invoice.payment_conflict} note={invoice.payment_conflict_note} />}
+      {invoice.payment_conflict && (
+        <PaymentConflict invoiceId={invoice.id} kind={invoice.payment_conflict} note={invoice.payment_conflict_note} />
+      )}
 
       {awaitingStripe && afterPayment === 'confirming' && <PaymentConfirmingNotice />}
       {awaitingStripe && afterPayment === 'slow' && (
@@ -260,7 +265,7 @@ export default function InvoiceDetail() {
       </div>
 
       {/* Adaptive Text Invoice + Collect Payment */}
-      {payable && (
+      {chargeable && (
         <div className="mt-4 space-y-2">
           <button
             onClick={handleTextInvoice}
@@ -298,12 +303,14 @@ export default function InvoiceDetail() {
         onClose={() => setShowMarkPaid(false)}
         invoiceId={invoice.id}
         invoiceNumber={invoice.invoice_number}
+        total={Number(invoice.total)}
+        amountPaid={invoice.amount_paid}
       />
 
       {/* Payment Modal */}
-      {/* Unmounts if the invoice stops taking payments (paid elsewhere), unless a payment was
-          already handed to Stripe here: then its answer stays on screen. */}
-      {showPayment && (canTakePayment(invoice.payment_status) || afterPayment !== null || paymentResult !== null) && (
+      {/* Unmounts if the invoice stops taking payments (paid elsewhere) or is part paid (alc-dfl),
+          unless a payment was already handed to Stripe here: then its answer stays on screen (alc-yk8). */}
+      {showPayment && ((canTakePayment(invoice.payment_status) && !isPartPaid(invoice)) || afterPayment !== null || paymentResult !== null) && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 px-4">
           <div className="bg-white rounded-lg shadow-xl p-6 w-full max-w-md">
             <div className="flex items-center justify-between mb-4">
@@ -340,12 +347,83 @@ const CONFLICT_TITLES: Record<string, string> = {
   underpaid: 'Stripe payment below the invoice total, review needed',
   link_open: 'Texted payment link still open, void it in Stripe',
 }
-function PaymentConflict({ kind, note }: { kind: string; note: string | null }) {
+function PaymentConflict({ invoiceId, kind, note }: { invoiceId: string; kind: string; note: string | null }) {
   const title = CONFLICT_TITLES[kind] ?? 'Paid twice, refund needed'
   return (
     <div role="alert" className="mb-4 rounded-lg border-2 border-red-300 bg-red-50 px-4 py-3">
       <p className="font-semibold text-red-800">{title}</p>
       {note && <p className="mt-1 whitespace-pre-line text-sm text-red-700">{note}</p>}
+      {kind === 'paid_twice' && <RecordRefund invoiceId={invoiceId} />}
+    </div>
+  )
+}
+
+// alc-dfl: once the duplicate payment is refunded (in Stripe, or by hand), Stacey records it here.
+// The server clears the paid-twice flag and keeps a dated line with her note.
+const REFUND_NOTE_MAX = 500
+function RecordRefund({ invoiceId }: { invoiceId: string }) {
+  const recordRefund = useRecordRefund()
+  const [open, setOpen] = useState(false)
+  const [note, setNote] = useState('')
+  const [error, setError] = useState<string | null>(null)
+
+  if (!open) {
+    return (
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        className="mt-3 rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-700 hover:bg-red-100 transition-colors"
+      >
+        Refund recorded
+      </button>
+    )
+  }
+
+  const save = async () => {
+    setError(null)
+    try {
+      await recordRefund.mutateAsync({ id: invoiceId, note: note.trim() })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not record the refund. Please try again.')
+    }
+  }
+
+  return (
+    <div className="mt-3 space-y-2">
+      <label htmlFor="refund-note" className="block text-sm font-medium text-red-800">
+        How was it refunded? (optional)
+      </label>
+      <textarea
+        id="refund-note"
+        value={note}
+        onChange={(e) => setNote(e.target.value)}
+        maxLength={REFUND_NOTE_MAX}
+        rows={2}
+        placeholder="e.g. Refunded the card payment in Stripe"
+        className="w-full rounded-md border border-red-200 bg-white px-3 py-2 text-sm text-gray-800 focus:outline-none focus:ring-2 focus:ring-brand-green"
+      />
+      {error && <p className="text-sm text-red-700">{error}</p>}
+      <div className="flex gap-2">
+        <button
+          type="button"
+          onClick={save}
+          disabled={recordRefund.isPending}
+          className="rounded-md bg-red-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-800 transition-colors disabled:opacity-50"
+        >
+          {recordRefund.isPending ? 'Saving…' : 'Save'}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setOpen(false)
+            setError(null)
+          }}
+          disabled={recordRefund.isPending}
+          className="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50 transition-colors disabled:opacity-50"
+        >
+          Cancel
+        </button>
+      </div>
     </div>
   )
 }

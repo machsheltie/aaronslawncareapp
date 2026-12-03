@@ -1985,7 +1985,8 @@ test('webhook invoice.paid below the invoice total does not mark it paid (c)', a
   assert.equal(row.payment_status, 'unpaid');
   assert.equal(row.paid_at, null);
   assert.equal(row.payment_method, null);
-  assert.equal(Number(row.amount_paid), 0);
+  // alc-dfl: what Stripe collected is recorded, so the rest can be taken in cash and add up.
+  assert.equal(Number(row.amount_paid), 79.99);
   assert.equal(row.payment_conflict, 'underpaid');
   assert.match(row.payment_conflict_note, /Stripe invoice in_texted paid \$79\.99, less than the \$80\.00 total\. Not marked paid; review needed\./);
   assert.deepEqual(warned.mock.calls.map((c) => c.arguments), [
