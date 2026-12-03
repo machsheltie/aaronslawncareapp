@@ -98,8 +98,21 @@ const rowStorage = {
   },
 }
 
+/** Counts wipes of the phone copy. A restore that started before a wipe must not bring the old data back. */
+let wipeEpoch = 0
+
 export function createOfflinePersister(throttleTime?: number) {
-  return createAsyncStoragePersister({ storage: rowStorage, key: OFFLINE_CACHE_ROW_KEY, throttleTime })
+  const persister = createAsyncStoragePersister({ storage: rowStorage, key: OFFLINE_CACHE_ROW_KEY, throttleTime })
+  const restoreClient = persister.restoreClient
+  return {
+    ...persister,
+    // A 401 (or sign-out) always wins: if the cache was wiped while the read was in flight, restore nothing.
+    restoreClient: async () => {
+      const epoch = wipeEpoch
+      const restored = await restoreClient()
+      return epoch === wipeEpoch ? restored : undefined
+    },
+  }
 }
 
 /** Options for PersistQueryClientProvider (and persistQueryClientSave/Restore in tests). */
@@ -117,6 +130,7 @@ export function offlinePersistOptions(client: QueryClient, buster: string = APP_
  * shared phone never sees it. Never throws: where IndexedDB is missing there is nothing to delete.
  */
 export async function clearPersistedCache(): Promise<void> {
+  wipeEpoch++
   try {
     await db.queryCache.clear()
   } catch {

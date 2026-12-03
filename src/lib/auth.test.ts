@@ -113,6 +113,15 @@ describe('auth client', () => {
     expect(sleep).not.toHaveBeenCalled()
   })
 
+  it('checkSessionWithRetry: with no signal, one try and no retry wait', async () => {
+    const sleep = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { onLine: false })
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))
+    expect(await checkSessionWithRetry([1000, 2000, 4000], sleep)).toEqual({ status: 'unreachable' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(sleep).not.toHaveBeenCalled()
+  })
+
   it('a 401 from a data query notifies listeners with null (expired session)', async () => {
     fetchMock.mockResolvedValue(jsonResponse(401, { error: { code: 'UNAUTHENTICATED', message: 'no' } }))
     const cb = vi.fn()

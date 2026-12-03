@@ -10,6 +10,7 @@ import {
   OFFLINE_CACHE_ROW_KEY,
   offlinePersistOptions,
   isOfflineQuery,
+  clearPersistedCache,
 } from '@/lib/offlineCache'
 import { signOut, clearCacheOnSignOut } from '@/lib/auth'
 import { apiFetch } from '@/lib/api'
@@ -142,6 +143,23 @@ describe('persisted field cache', () => {
     const b = track(newClient())
     await persistQueryClientRestore({ queryClient: b, ...offlinePersistOptions(b, 'build-2') })
     expect(b.getQueryData(['jobs', { date: today }])).toBeUndefined()
+  })
+})
+
+describe('a 401 wins over a restore that is still reading', () => {
+  it('a wipe that lands while the restore reads IndexedDB is not undone by the restore', async () => {
+    const a = track(newClient())
+    await a.fetchQuery({ queryKey: ['jobs', { date: today }], queryFn: async () => [job('j1', today)] })
+    await persistQueryClientSave({ queryClient: a, ...offlinePersistOptions(a) })
+
+    const b = track(newClient())
+    // restore starts reading the old row, and the 401 wipe starts before the read comes back
+    const restoring = persistQueryClientRestore({ queryClient: b, ...offlinePersistOptions(b) })
+    const wiping = clearPersistedCache()
+    await Promise.all([restoring, wiping])
+
+    expect(b.getQueryData(['jobs', { date: today }])).toBeUndefined()
+    expect(await persistedRow()).toBeUndefined()
   })
 })
 

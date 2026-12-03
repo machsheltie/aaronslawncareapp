@@ -16,7 +16,7 @@ function returnPath(state: unknown): string {
 }
 
 export default function Login() {
-  const { user, signIn, loading } = useAuth()
+  const { user, signIn, loading, sessionExpired } = useAuth()
   const location = useLocation()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -55,6 +55,12 @@ export default function Login() {
         {/* Login Card */}
         <div className="bg-green-200 rounded-lg shadow-md p-6">
           <h2 className="text-xl font-semibold text-gray-800 mb-6">Sign In</h2>
+
+          {sessionExpired && !error && (
+            <div role="status" className="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-3 rounded mb-4 text-sm">
+              Your sign-in expired. Sign in again to send your saved changes.
+            </div>
+          )}
 
           {error && (
             <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded mb-4 text-sm">

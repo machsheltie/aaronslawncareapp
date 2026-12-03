@@ -1,6 +1,7 @@
 // Cookie-session auth client for the Railway server.
 import { apiFetch, onUnauthenticated, toApiError } from '@/lib/api'
 import { clearPersistedCache } from '@/lib/offlineCache'
+import { db } from '@/lib/offlineDb'
 
 export type AppUser = { id: string; email: string }
 
@@ -18,7 +19,65 @@ function notify(user: AppUser | null) {
 }
 
 // Any 401 from the API means the session is gone.
-onUnauthenticated(() => notify(null))
+onUnauthenticated(() => {
+  void forgetRememberedUser()
+  notify(null)
+})
+
+// alc-yi5: who the phone may open as when the server cannot be reached. Only the id, the email and
+// when the server last confirmed the sign-in: never a password or a token.
+export interface RememberedUser extends AppUser {
+  verifiedAt: number
+}
+
+const REMEMBERED_KEY = 'rememberedUser'
+
+/** The remembered user, or null when there is none (or the stored record is not the expected shape). */
+export async function getRememberedUser(): Promise<RememberedUser | null> {
+  try {
+    const v = (await db.meta.get(REMEMBERED_KEY))?.value as Partial<RememberedUser> | undefined
+    if (!v || typeof v.id !== 'string' || typeof v.email !== 'string' || typeof v.verifiedAt !== 'number') return null
+    return { id: v.id, email: v.email, verifiedAt: v.verifiedAt }
+  } catch {
+    return null
+  }
+}
+
+/** Forget the remembered user (sign-out, 401). Never throws: with no IndexedDB there is nothing to forget. */
+export async function forgetRememberedUser(): Promise<void> {
+  try {
+    await db.meta.delete(REMEMBERED_KEY)
+  } catch {
+    // no IndexedDB: nothing was remembered
+  }
+}
+
+type VerifiedListener = (user: AppUser) => void
+const verifiedListeners = new Set<VerifiedListener>()
+
+/** Called whenever the server has just confirmed a sign-in (session check or login). For the reconnect replay (alc-3hw). */
+export function onSessionVerified(cb: VerifiedListener): () => void {
+  verifiedListeners.add(cb)
+  return () => {
+    verifiedListeners.delete(cb)
+  }
+}
+
+/** Record that the server confirmed this user now, and tell the listeners. */
+async function markVerified(user: AppUser): Promise<void> {
+  try {
+    await db.meta.put({ key: REMEMBERED_KEY, value: { id: user.id, email: user.email, verifiedAt: Date.now() } })
+  } catch {
+    // no IndexedDB: the app just cannot open offline
+  }
+  verifiedListeners.forEach((cb) => {
+    try {
+      cb(user)
+    } catch {
+      // a faulty listener must not break the others
+    }
+  })
+}
 
 /** The server could not answer the session check (offline, weak signal, 5xx, bad reply). */
 export class ServerUnreachableError extends Error {
@@ -51,7 +110,9 @@ export async function getSession(): Promise<AppUser | null> {
   const u = json?.user
   if (u == null) return null
   if (typeof u.id !== 'string' || typeof u.email !== 'string') throw new ServerUnreachableError()
-  return { id: u.id, email: u.email }
+  const verified = { id: u.id, email: u.email }
+  await markVerified(verified)
+  return verified
 }
 
 export type SessionCheck = { status: 'ok'; user: AppUser | null } | { status: 'unreachable' }
@@ -73,7 +134,10 @@ export async function checkSessionWithRetry(
       return { status: 'ok', user: await getSession() }
     } catch (e) {
       if (!(e instanceof ServerUnreachableError)) throw e
-      if (attempt >= delays.length) return { status: 'unreachable' }
+      // no signal: waiting 1+2+4 s cannot help, so the caller can fall back to the remembered user at once
+      if (attempt >= delays.length || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        return { status: 'unreachable' }
+      }
       await sleep(delays[attempt])
     }
   }
@@ -95,7 +159,9 @@ export async function signIn(email: string, password: string): Promise<{ error: 
     if (!u || typeof u.id !== 'string' || typeof u.email !== 'string') {
       return { error: new Error('Unexpected response from the server.') }
     }
-    notify({ id: u.id, email: u.email })
+    const signedIn = { id: u.id, email: u.email }
+    await markVerified(signedIn)
+    notify(signedIn)
     return { error: null }
   } catch (e) {
     return { error: e instanceof Error ? e : new Error(String(e)) }
@@ -111,6 +177,7 @@ export async function signOut(): Promise<void> {
     throw new Error(SIGN_OUT_FAILED)
   }
   if (!res.ok && res.status !== 401) throw new Error(SIGN_OUT_FAILED)
+  await forgetRememberedUser()
   notify(null)
 }
 
