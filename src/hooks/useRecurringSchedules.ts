@@ -168,6 +168,13 @@ export function useUpdateRecurringSchedule() {
       queryClient.invalidateQueries({ queryKey: ['recurring_schedules'] })
       queryClient.invalidateQueries({ queryKey: ['jobs'] })
     },
+    // The schedule saved but its visits could not be refreshed: the lists still have to show the save.
+    onError: (error) => {
+      if (error instanceof ScheduleSavedError) {
+        queryClient.invalidateQueries({ queryKey: ['recurring_schedules'] })
+        queryClient.invalidateQueries({ queryKey: ['jobs'] })
+      }
+    },
   })
 }
 
@@ -220,10 +227,21 @@ export class ScheduleSavedError extends Error {
  *    skip, a pause) or deleted, one before today, one on a skip date, or one that already has an
  *    invoice.
  *
- * The visits change first, then the schedule row, then the visits that come back. If the row's
- * save fails, the visits this edit cancelled are put back as they were, so every visit stays as it
- * was. If the revive after the save fails, the row holds the new values and the next generation or
- * save brings the visits back.
+ * The visits change first (scheduled ones, then the notes of the earlier-cancelled ones), then the
+ * schedule row, then the visits that come back. What happens when a step fails:
+ *  - A step before the row's save fails (looking up or updating the scheduled visits, cancelling
+ *    the stale ones, or moving the earlier-cancelled visits' note): the row is not saved and the
+ *    save rejects with that error, but nothing already written to the visits is undone. The visits
+ *    keep the new price, time, service, note and instructions, and any stale ones stay cancelled,
+ *    while the row keeps the old values. This is a known gap (alc-yon).
+ *  - The row's save fails: the earlier-cancelled visits that took the new note get the old one
+ *    back, the visits this edit cancelled are put back, and the scheduled visits (or a paused
+ *    schedule's paused ones) that took a new price, time, service, note or customer instructions
+ *    get the schedule's old value for it, so they match the row again. (A value written on a single
+ *    visit by hand and overwritten by the edit is not recovered: the edit overwrote it either way.)
+ *    These undo steps are best effort; the save rejects with the save's own error.
+ *  - Bringing the visits back after the save fails: the row stays saved with the new values and the
+ *    save rejects with a ScheduleSavedError. The visits that were not brought back stay cancelled.
  */
 export async function updateRecurringSchedule(id: string, changes: ScheduleChanges): Promise<RecurringSchedule> {
   const { data, error } = await api.from('recurring_schedules').select('*').eq('id', id).single()
@@ -263,6 +281,8 @@ export async function updateRecurringSchedule(id: string, changes: ScheduleChang
   }
   const updatesVisits = Object.keys(visitValues).length > 0
   let cancelledByThisEdit: string[] = [] // the visits this edit cancels, put back if the schedule save fails
+  // The visit values this edit changes, with the schedule's old value for each, set back if the save fails.
+  const undoValues: { target: VisitTarget; ids: string[]; values: Record<string, unknown> }[] = []
 
   if (updatesVisits || patternMoves || endMoves) {
     // A paused schedule's visits are the ones its pause cancelled: resuming brings them back, so
@@ -296,9 +316,14 @@ export async function updateRecurringSchedule(id: string, changes: ScheduleChang
         const own = editable.filter((v) => !followsScheduleNote(v.notes, current.notes))
         const { notes: _own, ...withoutNotes } = visitValues
         await updateVisits(id, today, target, follows.map((v) => v.id), visitValues)
-        if (Object.keys(withoutNotes).length > 0) await updateVisits(id, today, target, own.map((v) => v.id), withoutNotes)
+        undoValues.push({ target, ids: follows.map((v) => v.id), values: oldVisitValues(current, Object.keys(visitValues)) })
+        if (Object.keys(withoutNotes).length > 0) {
+          await updateVisits(id, today, target, own.map((v) => v.id), withoutNotes)
+          undoValues.push({ target, ids: own.map((v) => v.id), values: oldVisitValues(current, Object.keys(withoutNotes)) })
+        }
       } else {
         await updateVisits(id, today, target, editable.map((v) => v.id), visitValues)
+        undoValues.push({ target, ids: editable.map((v) => v.id), values: oldVisitValues(current, Object.keys(visitValues)) })
       }
     }
     // Cancelled with a reason, not left bare: the row keeps its (schedule, date) slot, and a later
@@ -307,26 +332,30 @@ export async function updateRecurringSchedule(id: string, changes: ScheduleChang
     await updateVisits(id, today, EDIT_SCHEDULED, cancelledByThisEdit, { status: 'cancelled', cancel_reason: 'schedule_edit' })
   }
 
-  // An edit-cancelled visit keeps the note it has until it comes back. A visit that only had the
-  // schedule's old note takes the new one now; a note written on the visit is never overwritten.
-  if ('notes' in saved) await syncEditCancelledNotes(id, today, current.notes, merged.notes)
+  // The visits an earlier edit cancelled keep the note they have until they come back. Those that
+  // only had the schedule's old note take the new one now, before the save. If this fails the row is
+  // not saved, but the visit writes above are not undone (see alc-yon). A note written on the visit
+  // is never overwritten.
+  const movedNotes = 'notes' in saved ? await syncEditCancelledNotes(id, today, current.notes, merged.notes) : []
   const { error: saveError } = await api
     .from('recurring_schedules')
     .update(patternMoves ? { ...saved, last_generated_date: null } : saved)
     .eq('id', id)
   if (saveError) {
-    // The row still has the old pattern, so put back the visits this edit just cancelled: a moved
-    // visit sits off the pattern, so neither the generator nor a plain save would bring it back.
-    // Best effort: if this fails too, the original error is the one reported.
+    // The row still has the old pattern and values. In this order: the earlier-cancelled visits
+    // that took the new note get the old one back; the visits this edit just cancelled are put back
+    // (a moved visit sits off the pattern, so neither the generator nor a plain save would bring it
+    // back); the visits that took a new value get the old one. Best effort: if a step fails, the
+    // original error is the one reported.
+    await updateVisits(id, today, EDIT_CANCELLED, movedNotes, { notes: current.notes }).catch(() => {})
     await updateVisits(id, today, EDIT_CANCELLED, cancelledByThisEdit, { status: 'scheduled', cancel_reason: null }).catch(() => {})
+    for (const u of undoValues) await updateVisits(id, today, u.target, u.ids, u.values).catch(() => {})
     throw saveError
   }
 
   // Brought back (from any save, as the generator does) carrying the schedule's values as they are
-  // after this edit, since the visit missed every update made while it was cancelled. After the
-  // save, not before: a failed save then leaves visits that still match the saved row (the
-  // dates the edit cancelled come back on the next generation or save), never visits on a pattern
-  // the row does not have. If this step fails the row is saved and a retry or the generator finishes.
+  // after this edit, since a cancelled visit missed every update made meanwhile. After the save, not
+  // before. If this step fails the row is already saved, and the error says so.
   try {
     await reviveFor(merged, today)
   } catch (e) {
@@ -338,6 +367,15 @@ export async function updateRecurringSchedule(id: string, changes: ScheduleChang
   // fails, the next My Day / Dashboard visit generates the same dates.
   if (patternMoves || endMoves) await generateOrDefer(merged)
   return { ...current, ...saved } as RecurringSchedule
+}
+
+// The schedule's current values for these visit columns, to set visits back to if the save fails.
+function oldVisitValues(schedule: RecurringSchedule, visitColumns: string[]): Record<string, unknown> {
+  const values: Record<string, unknown> = {}
+  for (const [field, column] of Object.entries(VISIT_COLUMN)) {
+    if (column && visitColumns.includes(column)) values[column] = normalised(field as keyof ScheduleChanges, schedule[field as keyof ScheduleChanges])
+  }
+  return values
 }
 
 // Brings back the edit-cancelled visits an active schedule needs. A paused schedule's visits come back on resume; a one-time schedule has no pattern.
@@ -353,11 +391,12 @@ const blank = (note: string | null | undefined) => !note || note.trim() === ''
 const followsScheduleNote = (visitNote: string | null, scheduleNote: string | null) =>
   blank(scheduleNote) ? blank(visitNote) : visitNote === scheduleNote
 
-// Moves the edit-cancelled visits that still carry the schedule's old note to its new note.
-async function syncEditCancelledNotes(scheduleId: string, today: string, oldNote: string | null, newNote: string | null) {
+// Moves the edit-cancelled visits that still carry the schedule's old note to its new note; returns the ones moved.
+async function syncEditCancelledNotes(scheduleId: string, today: string, oldNote: string | null, newNote: string | null): Promise<string[]> {
   const cancelled = await futureVisits(scheduleId, today, EDIT_CANCELLED)
   const ids = cancelled.filter((v) => followsScheduleNote(v.notes, oldNote)).map((v) => v.id)
   await updateVisits(scheduleId, today, EDIT_CANCELLED, ids, { notes: newNote })
+  return ids
 }
 
 type VisitTarget = { status: 'scheduled' } | { status: 'cancelled'; cancel_reason: 'paused' | 'schedule_edit' }

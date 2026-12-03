@@ -401,6 +401,30 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
       fake.respond = (c) => (c.table === 'recurring_schedules' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
       await expect(edit({ estimated_price: 85 })).rejects.toThrow('Server unreachable')
     })
+
+    it('alc-kvz: when the schedule cannot be saved, the visits that took the new price get the old one back, so they match the row', async () => {
+      const base = fake.respond
+      fake.respond = (c) => (c.table === 'recurring_schedules' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
+      await expect(edit({ estimated_price: 85 })).rejects.toThrow('Server unreachable')
+      const priceUpdates = jobUpdates().filter((u) => 'estimated_price' in (u.values as object))
+      expect(priceUpdates.map((u) => (u.values as { estimated_price: number }).estimated_price)).toEqual([85, 60])
+      const undo = priceUpdates[1]
+      expect(idsOf(undo)).toEqual(AHEAD.map((v) => v.id))
+      expect(filtersOf(undo)).toEqual(expect.arrayContaining(ONLY_FUTURE_SCHEDULED))
+      const row = fake.calls.findIndex((c) => c.table === 'recurring_schedules' && c.action === 'update')
+      expect(fake.calls.indexOf(undo)).toBeGreaterThan(row)
+    })
+
+    it('alc-kvz: when the schedule cannot be saved, a new note goes back only to the visits that took it, and a note written on a visit is left alone', async () => {
+      serve({ ahead: [{ ...AHEAD[0], notes: 'Own note' }, ...AHEAD.slice(1)] })
+      const base = fake.respond
+      fake.respond = (c) => (c.table === 'recurring_schedules' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
+      await expect(edit({ notes: 'Side gate' })).rejects.toThrow('Server unreachable')
+      const noteUpdates = jobUpdates().filter((u) => 'notes' in (u.values as object))
+      const undo = noteUpdates[noteUpdates.length - 1]
+      expect(undo.values).toEqual({ notes: 'Gate code 1234' })
+      expect(idsOf(undo)).toEqual(AHEAD.slice(1).map((v) => v.id))
+    })
   })
 
   describe('frequency, start date, end date', () => {
@@ -488,6 +512,21 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
       fake.respond = (c) => (c.table === 'jobs' && c.action === 'insert' ? { data: null, error: new Error('Server unreachable') } : base(c))
       await expect(edit({ frequency: 'biweekly' })).resolves.toBeDefined()
       expect(scheduleUpdates()[0].values).toMatchObject({ frequency: 'biweekly', last_generated_date: null })
+    })
+
+    it('alc-kvz: price and frequency together, a failed schedule save puts back the cancelled visits and the old price', async () => {
+      const base = fake.respond
+      fake.respond = (c) => (c.table === 'recurring_schedules' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
+      await expect(edit({ estimated_price: 85, frequency: 'biweekly' })).rejects.toThrow('Server unreachable')
+      const afterRow = jobUpdates().slice(jobUpdates().findIndex((u) => (u.values as { status?: string }).status === 'cancelled') + 1)
+      expect(afterRow.map((u) => JSON.stringify(u.values))).toEqual(
+        expect.arrayContaining([JSON.stringify({ status: 'scheduled', cancel_reason: null }), JSON.stringify({ estimated_price: 60 })]),
+      )
+      // the stale visits must be 'scheduled' again before the price goes back, as the undo only matches scheduled ones
+      const values = jobUpdates().map((u) => JSON.stringify(u.values))
+      const putBack = values.lastIndexOf(JSON.stringify({ status: 'scheduled', cancel_reason: null }))
+      expect(putBack).toBeGreaterThan(-1)
+      expect(values.lastIndexOf(JSON.stringify({ estimated_price: 60 }))).toBeGreaterThan(putBack)
     })
 
     it('price and frequency together: the price goes onto the visits first, then the stale ones are cancelled', async () => {
@@ -604,6 +643,70 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
         const sync = jobUpdates().find((u) => !('status' in (u.values as object)) && 'notes' in (u.values as object) && filtersOf(u).some((f) => f.col === 'cancel_reason'))
         expect(sync?.values).toEqual({ notes: 'Use the side gate' })
         expect(idsOf(sync!)).toEqual([EDITED[0].id])
+      })
+
+      it('alc-kvz: when bringing them back fails, the schedule and job lists are still refreshed, since the schedule was saved', async () => {
+        serve({ schedule: BIWEEKLY, ahead: ON_BIWEEKLY, editCancelled: EDITED })
+        const base = fake.respond
+        fake.respond = (c) => (c.table === 'jobs' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
+        const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
+        const spy = vi.spyOn(client, 'invalidateQueries')
+        const { result } = renderHook(() => useUpdateRecurringSchedule(), { wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children) })
+        await expect(result.current.mutateAsync({ id: 's-1', changes: { frequency: 'weekly' } })).rejects.toThrow('Server unreachable')
+        const keys = spy.mock.calls.map((c) => (c[0] as { queryKey: unknown[] }).queryKey[0])
+        expect(keys).toEqual(expect.arrayContaining(['recurring_schedules', 'jobs']))
+      })
+
+      it('alc-kvz: a failure that left the schedule unsaved does not refresh the lists', async () => {
+        const base = fake.respond
+        fake.respond = (c) => (c.table === 'recurring_schedules' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
+        const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
+        const spy = vi.spyOn(client, 'invalidateQueries')
+        const { result } = renderHook(() => useUpdateRecurringSchedule(), { wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children) })
+        await expect(result.current.mutateAsync({ id: 's-1', changes: { estimated_price: 85 } })).rejects.toThrow('Server unreachable')
+        expect(spy).not.toHaveBeenCalled()
+      })
+
+      describe('alc-kvz round 3: the earlier-cancelled visits notes, before the save', () => {
+        const OLD = 'Gate code 1234'
+        const setup = () => serve({ schedule: BIWEEKLY, ahead: ON_BIWEEKLY, editCancelled: EDITED.map((v) => ({ ...v, notes: OLD })) })
+        const noteWrites = () => jobUpdates().filter((u) => 'notes' in (u.values as object) && EDITED.some((v) => (idsOf(u) as string[] | undefined)?.includes(v.id)))
+        const failWhen = (pred: (c: Call) => boolean) => {
+          const base = fake.respond
+          fake.respond = (c) => (pred(c) ? { data: null, error: new Error('Server unreachable') } : base(c))
+        }
+        it('(a) when moving their note fails, the schedule row is not saved, the earlier-cancelled visits are not written to again and nothing is brought back', async () => {
+          setup()
+          failWhen((c) => c.table === 'jobs' && c.action === 'update' && (c.values as { notes?: string }).notes === 'Side gate' && c.filters.some(([col, , v]) => col === 'cancel_reason' && v === 'schedule_edit'))
+          await expect(edit({ notes: 'Side gate' })).rejects.toThrow('Server unreachable')
+          expect(scheduleUpdates()).toHaveLength(0)
+          expect(noteWrites()).toHaveLength(1) // the one failed attempt; no undo, nothing was written
+          expect(jobUpdates().filter((u) => (u.values as { status?: string }).status === 'scheduled')).toHaveLength(0) // nothing brought back
+        })
+        it('(b) when the save fails after their note moved, it goes back to the old note, before they could come back', async () => {
+          setup()
+          failWhen((c) => c.table === 'recurring_schedules' && c.action === 'update')
+          await expect(edit({ notes: 'Side gate' })).rejects.toThrow('Server unreachable')
+          const writes = noteWrites().map((u) => (u.values as { notes: string }).notes)
+          expect(writes).toEqual(['Side gate', OLD])
+          expect(callsTo('jobs', 'insert')).toHaveLength(0)
+        })
+        it('(c) when everything succeeds, they have the new note and nothing is put back', async () => {
+          setup()
+          await edit({ notes: 'Side gate' })
+          expect(noteWrites().map((u) => (u.values as { notes: string }).notes)).toEqual(['Side gate'])
+          expect(scheduleUpdates()).toHaveLength(1)
+        })
+      })
+
+      it('alc-kvz round 2: when the schedule cannot be saved, the visits an earlier edit cancelled keep the note they had', async () => {
+        serve({ schedule: BIWEEKLY, ahead: ON_BIWEEKLY, editCancelled: EDITED.map((v) => ({ ...v, notes: 'Gate code 1234' })) })
+        const base = fake.respond
+        fake.respond = (c) => (c.table === 'recurring_schedules' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
+        await expect(edit({ notes: 'Use the side gate' })).rejects.toThrow('Server unreachable')
+        const onEditCancelled = jobUpdates().filter((u) => EDITED.some((v) => (idsOf(u) as string[] | undefined)?.includes(v.id)) && 'notes' in (u.values as object))
+        const finalNote = onEditCancelled.length ? (onEditCancelled[onEditCancelled.length - 1].values as { notes: string }).notes : 'Gate code 1234'
+        expect(finalNote).toBe('Gate code 1234')
       })
 
       it('when bringing them back fails, the save rejects with that error; the schedule is saved, and a plain save or the generator brings them back', async () => {
