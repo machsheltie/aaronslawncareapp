@@ -956,8 +956,9 @@ function ConvertQuoteModal({
         }
       )
     } catch (err) {
-      // Nothing was saved (the server rolls the whole convert back); keep the form so Aaron can retry.
-      setError(failureMessage(`Couldn't add ${name} to the schedule`, err))
+      // An error from the server means it rolled the whole convert back. With no reply it may have
+      // gone through, and a retry returns the first result, so the message says so. The form stays.
+      setError(failureMessage(`Couldn't add ${name} to the schedule`, err, { repeatIsSafe: true }))
       setSaving(false)
     }
   }

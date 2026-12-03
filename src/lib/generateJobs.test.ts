@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { generateJobsForSchedule, type GeneratorStore, type GeneratedJob, type ScheduleToGenerate } from './generateJobs'
+import { generateJobsForSchedule, reviveNeededVisits, type GeneratorStore, type GeneratedJob, type ScheduleToGenerate, type UpcomingVisit } from './generateJobs'
 
 type Row = GeneratedJob & { id: number; status: string }
 
@@ -40,6 +40,10 @@ function fakeStore(opts: { sleep?: boolean } = {}) {
       await tick()
       if (fail.marker) throw new Error('marker update failed')
       markers.set(scheduleId, date)
+    },
+    async upcomingVisits() {
+      await tick()
+      return []
     },
     async reviveEditCancelled(sched, wanted, today) {
       await tick()
@@ -238,5 +242,30 @@ describe('generateJobsForSchedule: one-time schedules', () => {
     fail.insert = false
     await generateJobsForSchedule(store, oneTime(), '2026-06-03')
     expect(jobs).toHaveLength(1)
+  })
+})
+
+describe('reviveNeededVisits (alc-5gy)', () => {
+  const TODAY = '2026-12-02'
+  const visit = (id: string, date: string, over: Partial<UpcomingVisit> = {}): UpcomingVisit => ({
+    id, recurring_schedule_id: 's1', scheduled_date: date, status: 'scheduled', cancel_reason: null, notes: null, is_rescheduled: false, ...over,
+  })
+  const biweekly = schedule({ frequency: 'biweekly', start_date: '2026-12-02' }) // Dec 2, 16, 30
+
+  it('hands the store only the visits of this schedule, with the dates it needs, and has no way to cancel a visit', async () => {
+    const { store, revived } = fakeStore()
+    expect(Object.keys(store)).not.toContain('cancelOffPattern')
+    const visits = [visit('a', '2026-12-10'), visit('b', '2026-12-16', { status: 'cancelled', cancel_reason: 'schedule_edit' }), visit('c', '2026-12-16', { recurring_schedule_id: 's2' })]
+    let seen: readonly UpcomingVisit[] = []
+    store.reviveEditCancelled = async (_s, _d, _t, v) => { seen = v }
+    await reviveNeededVisits(store, biweekly, new Set(), TODAY, visits)
+    expect(seen.map((v) => v.id)).toEqual(['a', 'b'])
+    expect(revived).toHaveLength(0)
+  })
+
+  it('asks for the dates the saved schedule needs, without its skip dates', async () => {
+    const { store, revived } = fakeStore()
+    await reviveNeededVisits(store, biweekly, new Set(['2026-12-16']), TODAY, [])
+    expect(revived[0].dates).toEqual(['2026-12-02', '2026-12-30'])
   })
 })

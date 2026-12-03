@@ -486,3 +486,118 @@ describe('a schedule edit that fails part-way, and revived visits (alc-8v3)', ()
     expect(await marker()).toBe('2026-12-30')
   }, 60_000)
 })
+
+describe('schedule-edit edge cases (alc-5gy)', () => {
+  const WEDNESDAYS = ['2026-12-02', '2026-12-09', '2026-12-16', '2026-12-23', '2026-12-30']
+
+  const setNote = (date: string, note: string | null) =>
+    db.query('update jobs set notes = $1 where recurring_schedule_id = $2 and scheduled_date = $3', [note, scheduleId, date])
+  const scheduleRow = async () =>
+    (await api.from('recurring_schedules').select('*').eq('id', scheduleId).single()).data as Parameters<typeof generateJobsForSchedule>[1]
+  // From now on saving the schedule row itself fails (the visits before it have already changed).
+  function failScheduleSaves() {
+    const inner = globalThis.fetch
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+      const body = init.body ? JSON.parse(String(init.body)) : {}
+      if (body.table === 'recurring_schedules' && body.action === 'update') {
+        return new Response(JSON.stringify({ error: { code: 'DB_UNAVAILABLE', message: 'Database unavailable' } }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return inner(path, init)
+    })
+    return () => vi.stubGlobal('fetch', inner)
+  }
+  // A rain day: the visit moves to another date and is marked as moved.
+  const rainMove = (from: string, to: string) =>
+    db.query(
+      `update jobs set scheduled_date = $1, original_date = $2, is_rescheduled = true where recurring_schedule_id = $3 and scheduled_date = $2`,
+      [to, from, scheduleId],
+    )
+  // Biweekly saved (Dec 9 and 23 cancelled by that edit), then a weekly edit whose schedule save fails.
+  async function weeklyEditNotSaved() {
+    await updateRecurringSchedule(scheduleId, { frequency: 'biweekly' })
+    const restore = failScheduleSaves()
+    await expect(updateRecurringSchedule(scheduleId, { frequency: 'weekly' })).rejects.toThrow()
+    restore()
+  }
+  // The visits as the saved (biweekly) schedule row has them.
+  const MATCH_BIWEEKLY = ['2026-12-02', '2026-12-16', '2026-12-30']
+
+  it('acceptance 1: a live visit with its own note keeps it through a schedule-notes edit; visits that follow the schedule note take the new one', async () => {
+    await setNote('2026-12-09', 'Dog in the yard, call first')
+    await updateRecurringSchedule(scheduleId, { notes: 'Use the side gate' })
+
+    const j = await jobs()
+    expect(j['2026-12-09'].notes).toBe('Dog in the yard, call first')
+    expect(j['2026-12-16'].notes).toBe('Use the side gate')
+    expect(j['2026-12-02'].notes).toBe('Use the side gate')
+  }, 60_000)
+
+  it('acceptance 1: one save that changes the notes and the frequency keeps the own note of a visit it cancels, also after it is revived', async () => {
+    await setNote('2026-12-09', 'Dog in the yard, call first')
+    await updateRecurringSchedule(scheduleId, { notes: 'Use the side gate', frequency: 'biweekly' })
+
+    const cancelled = await jobs()
+    expect(cancelled['2026-12-09']).toMatchObject({ status: 'cancelled', cancel_reason: 'schedule_edit', notes: 'Dog in the yard, call first' })
+
+    await updateRecurringSchedule(scheduleId, { frequency: 'weekly' })
+
+    const j = await jobs()
+    expect(live(j)).toEqual(WEDNESDAYS)
+    expect(j['2026-12-09'].notes).toBe('Dog in the yard, call first')
+    expect(j['2026-12-23'].notes).toBe('Use the side gate')
+  }, 60_000)
+
+  it('acceptance 2: when the schedule save fails the visits still match the saved row, and the My Day generator and a plain save keep them so, leaving a rain-day move alone', async () => {
+    await weeklyEditNotSaved()
+    expect((await scheduleRow()).frequency).toBe('biweekly')
+    expect(live(await jobs())).toEqual(MATCH_BIWEEKLY) // the revive waits for the save, so nothing is on the new pattern
+    await rainMove('2026-12-16', '2026-12-17')
+
+    await generateJobsForSchedule(generatorStore, await scheduleRow(), todayInLouisville())
+    await updateRecurringSchedule(scheduleId, { estimated_price: 85 })
+
+    const j = await jobs()
+    expect(live(j)).toEqual(['2026-12-02', '2026-12-17', '2026-12-30'])
+    expect(j['2026-12-09']).toMatchObject({ status: 'cancelled', cancel_reason: 'schedule_edit' })
+    expect(j['2026-12-23']).toMatchObject({ status: 'cancelled', cancel_reason: 'schedule_edit' })
+  }, 60_000)
+
+  it('acceptance 2: the save works but bringing the visits back fails; the next generation brings them back, and the retried edit finishes too', async () => {
+    await updateRecurringSchedule(scheduleId, { frequency: 'biweekly' })
+    const inner = globalThis.fetch
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+      const body = init.body ? JSON.parse(String(init.body)) : {}
+      if (body.table === 'jobs' && body.action === 'update' && JSON.stringify(body).includes('"status":"scheduled"')) {
+        return new Response(JSON.stringify({ error: { code: 'DB_UNAVAILABLE', message: 'Database unavailable' } }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return inner(path, init)
+    })
+    await expect(updateRecurringSchedule(scheduleId, { frequency: 'weekly' })).rejects.toThrow()
+    vi.stubGlobal('fetch', inner)
+    expect((await scheduleRow()).frequency).toBe('weekly') // saved
+    expect(live(await jobs())).toEqual(MATCH_BIWEEKLY) // the dates are still empty
+
+    await generateJobsForSchedule(generatorStore, await scheduleRow(), todayInLouisville())
+
+    expect(live(await jobs())).toEqual(WEDNESDAYS)
+  }, 60_000)
+
+  it('regression: a visit Aaron moves by hand on the Edit Job form (no moved flag) is not cancelled by the generator or a save', async () => {
+    // what JobForm sends: a new scheduled_date and nothing else about moving
+    const moved = (await jobs())['2026-12-09']
+    await api.from('jobs').update({ scheduled_date: '2026-12-10' }).eq('id', moved.id)
+
+    await generateJobsForSchedule(generatorStore, await scheduleRow(), todayInLouisville())
+    await updateRecurringSchedule(scheduleId, { estimated_price: 85 })
+
+    const j = await jobs()
+    expect(j['2026-12-10']).toMatchObject({ status: 'scheduled', cancel_reason: null })
+    expect(live(j)).toEqual(['2026-12-02', '2026-12-10', '2026-12-16', '2026-12-23', '2026-12-30'])
+  }, 60_000)
+})

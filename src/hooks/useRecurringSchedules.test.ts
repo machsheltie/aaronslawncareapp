@@ -44,7 +44,7 @@ vi.mock('@/lib/api', () => {
   return { api: { from: (table: string) => new Builder(table) } }
 })
 
-import { usePauseSchedule, useDeleteRecurringSchedule, useUpdateRecurringSchedule } from './useRecurringSchedules'
+import { usePauseSchedule, useDeleteRecurringSchedule, useUpdateRecurringSchedule, useGenerateUpcomingJobs } from './useRecurringSchedules'
 
 // 21:30 on 2 Dec in Louisville is already 3 Dec in UTC: the "today" the hooks use must be Dec 2.
 const NOW = '2026-12-03T02:30:00Z'
@@ -244,17 +244,24 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
     preferred_time: '08:00:00', estimated_price: 60, notes: 'Gate code 1234', customer_instructions: null,
     last_generated_date: '2026-12-30', is_active: true, paused_at: null, pause_reason: null,
   }
-  const AHEAD = ['2026-12-02', '2026-12-09', '2026-12-16', '2026-12-23', '2026-12-30'].map((d) => ({ id: `j-${d.slice(5)}`, scheduled_date: d }))
+  // Each carries the schedule's own note, as a generated visit does.
+  const AHEAD = ['2026-12-02', '2026-12-09', '2026-12-16', '2026-12-23', '2026-12-30'].map((d) => ({ id: `j-${d.slice(5)}`, scheduled_date: d, notes: 'Gate code 1234' }))
   const jobId = (date: string) => `j-${date.slice(5)}`
 
-  type Visit = { id: string; scheduled_date: string }
+  type Visit = { id: string; scheduled_date: string; notes?: string | null; is_rescheduled?: boolean }
   type Setup = { schedule?: Record<string, unknown>; ahead?: Visit[]; editCancelled?: Visit[]; invoiced?: string[]; skips?: string[] }
   // The schedule row, the visits still to come (scheduled, or cancelled by an earlier edit), the
-  // invoices on them and the skip dates, as the server holds them. `ahead` answers whatever the
-  // lookup asks for except the edit-cancelled visits, which `editCancelled` answers.
+  // invoices on them and the skip dates, as the server holds them. `ahead` answers the lookups of
+  // scheduled visits and `editCancelled` the lookups of edit-cancelled ones; the lookup of both
+  // together (the generator's) gets both, with a visit this edit cancelled moved from one to the other.
   function serve({ schedule = EDITABLE, ahead = AHEAD, editCancelled: editCancelledAtStart = [], invoiced = [], skips = [] }: Setup = {}) {
     let editCancelled = editCancelledAtStart
+    const cancelledByThisEdit = new Set<string>()
     fake.respond = (c) => {
+      if (c.table === 'jobs' && c.action === 'update' && (c.values as { status?: string }).status === 'cancelled') {
+        const ids = c.filters.find(([col, op]) => col === 'id' && op === 'in')?.[2] as string[] | undefined
+        for (const id of ids ?? []) cancelledByThisEdit.add(id)
+      }
       if (c.table === 'jobs' && c.action === 'update' && (c.values as { status?: string }).status === 'scheduled') {
         // a visit brought back is not edit-cancelled any more, as on the server
         const brought = c.filters.find(([col, op]) => col === 'id' && op === 'in')?.[2] as string[] | undefined
@@ -263,6 +270,18 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
       if (c.table === 'recurring_schedules' && c.action === 'select') return { data: schedule, error: null }
       if (c.table === 'jobs' && c.action === 'select') {
         const edited = c.filters.some(([col, , v]) => col === 'cancel_reason' && v === 'schedule_edit')
+        const both = c.filters.some(([col, op]) => col === 'status' && op === 'in')
+        if (both) {
+          const row = { recurring_schedule_id: 's-1', notes: null, is_rescheduled: false }
+          const cancelledNow = ahead.filter((v) => cancelledByThisEdit.has(v.id))
+          return {
+            data: [
+              ...ahead.filter((v) => !cancelledByThisEdit.has(v.id)).map((v) => ({ ...row, ...v, status: 'scheduled', cancel_reason: null })),
+              ...[...editCancelled, ...cancelledNow].map((v) => ({ ...row, ...v, status: 'cancelled', cancel_reason: 'schedule_edit' })),
+            ],
+            error: null,
+          }
+        }
         return { data: edited ? editCancelled : ahead, error: null }
       }
       if (c.table === 'invoices') return { data: invoiced.map((job_id) => ({ job_id })), error: null }
@@ -335,11 +354,12 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
       const reason = (c: Call) => filtersOf(c).find((f) => f.col === 'cancel_reason')
       const lookups = callsTo('jobs', 'select')
       expect(lookups.length).toBeGreaterThan(0)
-      for (const c of [...lookups, ...jobUpdates()]) {
-        const isScheduled = status(c)?.value === 'scheduled'
-        const isEditCancelled = status(c)?.value === 'cancelled' && reason(c)?.value === 'schedule_edit'
-        expect(isScheduled || isEditCancelled).toBe(true)
-      }
+      const isTarget = (c: Call) =>
+        status(c)?.value === 'scheduled' || (status(c)?.value === 'cancelled' && reason(c)?.value === 'schedule_edit')
+      // the generator's one lookup reads scheduled and cancelled visits and picks the edit-cancelled ones itself
+      const isCombined = (c: Call) => status(c)?.op === 'in' && JSON.stringify(status(c)?.value) === JSON.stringify(['scheduled', 'cancelled'])
+      for (const c of lookups) expect(isTarget(c) || isCombined(c)).toBe(true)
+      for (const c of jobUpdates()) expect(isTarget(c)).toBe(true) // every update re-checks it
     })
 
     it('leaves a visit that already has an invoice alone', async () => {
@@ -442,7 +462,7 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
     })
 
     it('a later end date cancels nothing, and a visit a rain day moved to another day survives the change', async () => {
-      serve({ ahead: [...AHEAD, { id: 'j-moved', scheduled_date: '2026-12-10' }] })
+      serve({ ahead: [...AHEAD, { id: 'j-moved', scheduled_date: '2026-12-10', is_rescheduled: true }] })
       await edit({ end_date: '2027-06-01' })
       expect(jobUpdates()).toHaveLength(0)
       expect(scheduleUpdates()[0].values).toEqual({ end_date: '2027-06-01' })
@@ -502,19 +522,21 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
         expect(cancelsOf()).toHaveLength(0)
       })
 
-      it('looks for them only among visits still to come that an edit cancelled, never a pause, hand or skip cancel', async () => {
+      it('reads only visits still to come, not deleted, and puts back only ones an edit cancelled, never a pause, hand or skip cancel', async () => {
         serve({ schedule: BIWEEKLY, ahead: ON_BIWEEKLY, editCancelled: EDITED })
         await edit({ frequency: 'weekly' })
-        const lookup = callsTo('jobs', 'select').find((c) => c.filters.some(([, , v]) => v === 'schedule_edit'))
+        const lookup = callsTo('jobs', 'select').find((c) => filtersOf(c).some((f) => f.col === 'status' && f.op === 'in'))
         expect(filtersOf(lookup!)).toEqual(
           expect.arrayContaining([
-            { col: 'recurring_schedule_id', op: 'eq', value: 's-1' },
-            { col: 'status', op: 'eq', value: 'cancelled' },
-            { col: 'cancel_reason', op: 'eq', value: 'schedule_edit' },
+            { col: 'recurring_schedule_id', op: 'in', value: ['s-1'] },
+            { col: 'status', op: 'in', value: ['scheduled', 'cancelled'] },
             { col: 'scheduled_date', op: 'gte', value: LOUISVILLE_TODAY },
             { col: 'deleted_at', op: 'is', value: null },
           ]),
         )
+        // what is put back is named by id and re-checked as edit-cancelled by the update itself
+        expect(idsOf(revives()[0])).toEqual(EDITED.map((v) => v.id))
+        expect(filtersOf(revives()[0])).toEqual(expect.arrayContaining([{ col: 'cancel_reason', op: 'eq', value: 'schedule_edit' }]))
       })
 
       it('brings back only the dates the schedule now needs: not a skip date, not one with an invoice', async () => {
@@ -545,10 +567,10 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
         expect(revives()).toHaveLength(1)
         expect(idsOf(revives()[0])).toEqual(EDITED.map((v) => v.id))
         expect(revives()[0].values).toMatchObject({ status: 'scheduled', cancel_reason: null, estimated_price: 85 })
-        // before the schedule row is saved, so a failure there is retried in full
+        // after the schedule row is saved, so a failed save never leaves visits on a pattern the row lacks
         const revive = fake.calls.findIndex((c) => c.table === 'jobs' && c.action === 'update' && (c.values as { status?: string }).status === 'scheduled')
         const save = fake.calls.findIndex((c) => c.table === 'recurring_schedules' && c.action === 'update')
-        expect(save).toBeGreaterThan(revive)
+        expect(revive).toBeGreaterThan(save)
       })
 
       it('alc-8v3: a visit with a note of its own keeps it; one with none takes the schedule note', async () => {
@@ -584,12 +606,12 @@ describe('useUpdateRecurringSchedule: editing a schedule', () => {
         expect(idsOf(sync!)).toEqual([EDITED[0].id])
       })
 
-      it('when bringing them back fails, the schedule is not changed and the save rejects with that error', async () => {
+      it('when bringing them back fails, the save rejects with that error; the schedule is saved, and a plain save or the generator brings them back', async () => {
         serve({ schedule: BIWEEKLY, ahead: ON_BIWEEKLY, editCancelled: EDITED })
         const base = fake.respond
         fake.respond = (c) => (c.table === 'jobs' && c.action === 'update' ? { data: null, error: new Error('Server unreachable') } : base(c))
         await expect(edit({ frequency: 'weekly' })).rejects.toThrow('Server unreachable')
-        expect(scheduleUpdates()).toHaveLength(0)
+        expect(scheduleUpdates()).toHaveLength(1) // saved before the visits are brought back
       })
     })
   })
@@ -663,5 +685,33 @@ describe('useUpdateRecurringSchedule: fields not given (alc-d50)', () => {
     await result.current.mutateAsync({ id: 's-1', changes: { estimated_price: 85, frequency: undefined, start_date: undefined, notes: undefined } })
 
     expect(callsTo('recurring_schedules', 'update')[0].values).toEqual({ estimated_price: 85 })
+  })
+})
+
+describe('useGenerateUpcomingJobs: one jobs lookup per load (alc-5gy)', () => {
+  const active = (id: string) => ({ ...SCHEDULE, id, is_active: true, paused_at: null })
+  const jobSelects = () => callsTo('jobs', 'select')
+
+  async function load(count: number) {
+    const schedules = Array.from({ length: count }, (_, i) => active(`s-${i + 1}`))
+    fake.respond = (c) => (c.table === 'recurring_schedules' && c.action === 'select' ? { data: schedules, error: null } : { data: [], error: null })
+    const { result } = renderHook(() => useGenerateUpcomingJobs(), { wrapper: wrap() })
+    await result.current.mutateAsync()
+  }
+
+  it('acceptance 4: the same number of jobs lookups for 1 schedule and for 6', async () => {
+    await load(1)
+    const one = jobSelects().length
+    fake.calls = []
+    await load(6)
+    expect(jobSelects().length).toBe(one)
+    expect(one).toBe(1)
+  })
+
+  it('asks for the visits of every schedule in that one lookup', async () => {
+    await load(3)
+    const lookup = jobSelects()[0]
+    const ids = filtersOf(lookup).find((f) => f.col === 'recurring_schedule_id' && f.op === 'in')
+    expect(ids?.value).toEqual(['s-1', 's-2', 's-3'])
   })
 })

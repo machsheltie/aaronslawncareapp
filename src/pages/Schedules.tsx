@@ -9,6 +9,32 @@ import {
 } from '@/hooks/useRecurringSchedules'
 import { SERVICE_TYPES } from '@/hooks/useJobs'
 import FormError from '@/components/common/FormError'
+import { formatDate } from '@/lib/dates'
+
+// What a screen reader announces for each Edit link. Schedules of the same customer, service and
+// frequency would read the same, so those get their start date, and any still identical a number.
+function editLinkNames(rows: { id: string; start_date: string; base: string }[]): Map<string, string> {
+  type Row = (typeof rows)[number]
+  const names = new Map<string, string>()
+  const withDate = (r: Row) => `${r.base}, starting ${formatDate(r.start_date)}`
+  const tally = (key: (r: Row) => string) => {
+    const seen = new Map<string, number>()
+    for (const r of rows) seen.set(key(r), (seen.get(key(r)) ?? 0) + 1)
+    return seen
+  }
+  const byBase = tally((r) => r.base)
+  const byDate = tally(withDate)
+  const ordinal = new Map<string, number>()
+  for (const r of rows) {
+    if ((byBase.get(r.base) ?? 0) < 2) { names.set(r.id, r.base); continue }
+    const dated = withDate(r)
+    if ((byDate.get(dated) ?? 0) < 2) { names.set(r.id, dated); continue }
+    const n = (ordinal.get(dated) ?? 0) + 1
+    ordinal.set(dated, n)
+    names.set(r.id, `${dated}, number ${n} of ${byDate.get(dated)}`)
+  }
+  return names
+}
 
 export default function Schedules() {
   const { data: schedules, isLoading } = useRecurringSchedules()
@@ -47,6 +73,14 @@ Reason (optional):`,
       deleteSchedule.mutate({ id, cancelFutureJobs: true })
     }
   }
+
+  const editNames = editLinkNames(
+    (schedules ?? []).map((sc) => ({
+      id: sc.id,
+      start_date: sc.start_date,
+      base: `Edit schedule: ${sc.customers?.name ?? 'customer'}, ${SERVICE_TYPES.find((t) => t.value === sc.service_type)?.label ?? sc.service_type}, ${FREQUENCY_OPTIONS.find((f) => f.value === sc.frequency)?.label ?? sc.frequency}`,
+    })),
+  )
 
   const actionError = pauseSchedule.error
     ? `Couldn't ${pauseSchedule.variables?.pause === false ? 'resume' : 'pause'} the schedule: ${pauseSchedule.error.message}`
@@ -147,7 +181,7 @@ Reason (optional):`,
                     )}
                     <Link
                       to={`/schedules/${schedule.id}/edit`}
-                      aria-label={`Edit schedule: ${schedule.customers?.name ?? 'customer'}, ${serviceLabel}, ${freqLabel}`}
+                      aria-label={editNames.get(schedule.id)}
                       className="text-xs bg-gray-100 text-gray-700 px-2 py-1 rounded hover:bg-gray-200 transition-colors"
                     >
                       Edit

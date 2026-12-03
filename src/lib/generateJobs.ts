@@ -1,5 +1,7 @@
 import { scheduleDatesToGenerate } from './recurrence'
 
+const LOOKAHEAD_DAYS = 28
+
 /** A job row as the generator inserts it. */
 export type GeneratedJob = {
   customer_id: string
@@ -26,12 +28,29 @@ export type ScheduleToGenerate = {
   last_generated_date: string | null
 }
 
+/** A visit still to come (not deleted) as the generator reads it: scheduled, or cancelled for any reason. */
+export type UpcomingVisit = {
+  id: string
+  recurring_schedule_id: string
+  scheduled_date: string
+  status: string
+  cancel_reason: string | null
+  notes: string | null
+  is_rescheduled: boolean
+}
+
 /**
  * What the generator needs from the database. Every method throws on failure, so a failed read
  * or write can never be mistaken for "nothing there" or "all done".
  */
 export interface GeneratorStore {
   skipDates(scheduleId: string): Promise<Set<string>>
+  /**
+   * The visits from `today` on of these schedules, in one lookup (one per 100 schedules at most): every
+   * visit that is scheduled or cancelled, not deleted. The generator reads this once per load
+   * instead of once per schedule.
+   */
+  upcomingVisits(scheduleIds: string[], today: string): Promise<UpcomingVisit[]>
   /** True when ANY job (cancelled, moved or deleted too) exists for the schedule. */
   hasAnyJob(scheduleId: string): Promise<boolean>
   /**
@@ -44,9 +63,15 @@ export interface GeneratorStore {
    * Brings back, as scheduled and carrying the schedule's values, the visits of this schedule that
    * a schedule edit cancelled ('schedule_edit') and that are on one of `dates` (from `today` on).
    * A visit that already has a note of its own keeps it. Never touches a visit cancelled any other
-   * way, one with an invoice, or one that is not on `dates`.
+   * way, one with an invoice, or one that is not on `dates`. `visits` is what `upcomingVisits`
+   * returned for this schedule.
    */
-  reviveEditCancelled(schedule: ScheduleToGenerate, dates: ReadonlySet<string>, today: string): Promise<void>
+  reviveEditCancelled(
+    schedule: ScheduleToGenerate,
+    dates: ReadonlySet<string>,
+    today: string,
+    visits: readonly UpcomingVisit[],
+  ): Promise<void>
 }
 
 /**
@@ -54,7 +79,26 @@ export interface GeneratorStore {
  * from the start date (not from the generation marker), without its skip dates.
  */
 export function datesTheScheduleNeeds(schedule: ScheduleToGenerate, skips: ReadonlySet<string>, today: string): string[] {
-  return scheduleDatesToGenerate({ ...schedule, last_generated_date: null }, skips, today, 28)
+  return scheduleDatesToGenerate({ ...schedule, last_generated_date: null }, skips, today, LOOKAHEAD_DAYS)
+}
+
+/**
+ * Heals a schedule edit that stopped half way: an edit-cancelled visit ('schedule_edit') on a date
+ * the saved schedule needs comes back, so that date is not left empty for good. It only ever brings
+ * visits back; it never cancels one. (The edit saves the schedule row before it brings visits back,
+ * so no failure leaves visits on a pattern the row does not have, and nothing needs cancelling. A
+ * visit moved by hand, by a rain day or by a reschedule is never touched here.)
+ */
+export async function reviveNeededVisits(
+  store: GeneratorStore,
+  schedule: ScheduleToGenerate,
+  skips: ReadonlySet<string>,
+  today: string,
+  visits: readonly UpcomingVisit[],
+): Promise<void> {
+  const needed = new Set(datesTheScheduleNeeds(schedule, skips, today))
+  const own = visits.filter((v) => v.recurring_schedule_id === schedule.id)
+  if (needed.size > 0) await store.reviveEditCancelled(schedule, needed, today, own)
 }
 
 function jobFor(schedule: ScheduleToGenerate, scheduledDate: string): GeneratedJob {
@@ -73,6 +117,10 @@ function jobFor(schedule: ScheduleToGenerate, scheduledDate: string): GeneratedJ
 /**
  * Creates the upcoming jobs for one recurring schedule (4 weeks ahead of `today`).
  *
+ * `upcoming` is the schedule's visits from `store.upcomingVisits`; a caller that runs many
+ * schedules reads them for all of them at once and passes each its own, so the load makes one jobs
+ * lookup. Without it, the schedule's visits are read here.
+ *
  * Safe to run any number of times, from any device, at the same time:
  *  - inserts ignore a visit that already exists (database unique index), so races and retries
  *    cannot make duplicates, and nothing is checked-then-inserted;
@@ -87,6 +135,7 @@ export async function generateJobsForSchedule(
   store: GeneratorStore,
   schedule: ScheduleToGenerate,
   today: string,
+  upcoming?: readonly UpcomingVisit[],
 ): Promise<void> {
   if (schedule.frequency === 'one_time') {
     // A one-time schedule has exactly one job, created once. Schedules from before the marker
@@ -101,10 +150,10 @@ export async function generateJobsForSchedule(
   const skips = await store.skipDates(schedule.id)
   // First heal a schedule edit that stopped half way: its stale visits were cancelled but the
   // schedule kept the old pattern, so those dates would otherwise stay empty (a cancelled visit
-  // holds its slot, and dates up to the marker are never generated again).
-  const needed = datesTheScheduleNeeds(schedule, skips, today)
-  if (needed.length > 0) await store.reviveEditCancelled(schedule, new Set(needed), today)
-  const dates = scheduleDatesToGenerate(schedule, skips, today, 28)
+  // holds its slot, and dates up to the marker are never generated again); or its revive worked and
+  // the save did not, so visits sit on a pattern the schedule does not have.
+  await reviveNeededVisits(store, schedule, skips, today, upcoming ?? (await store.upcomingVisits([schedule.id], today)))
+  const dates = scheduleDatesToGenerate(schedule, skips, today, LOOKAHEAD_DAYS)
   if (dates.length === 0) return
 
   await store.insertJobs(dates.map((d) => jobFor(schedule, d)))

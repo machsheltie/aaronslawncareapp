@@ -190,6 +190,29 @@ describe('Schedules: Edit (alc-d50)', () => {
     expect(screen.getAllByRole('link', { name: /^Edit/ })).toHaveLength(3)
   })
 
+  it('alc-5gy acceptance 3: two schedules with the same customer, service and frequency get distinct Edit link names', async () => {
+    const second = { ...SCHEDULE, id: 's-2', start_date: '2026-12-09' }
+    fake.respond = (c) =>
+      c.table === 'recurring_schedules' && c.action === 'select' ? { data: [SCHEDULE, second], error: null } : { data: [], error: null }
+    renderWithProviders(<Schedules />)
+
+    const first = await screen.findByRole('link', { name: 'Edit schedule: Ann Lee, Mowing, Weekly, starting 11/4/2026' })
+    expect(first).toHaveAttribute('href', '/schedules/s-1/edit')
+    expect(screen.getByRole('link', { name: 'Edit schedule: Ann Lee, Mowing, Weekly, starting 12/9/2026' })).toHaveAttribute('href', '/schedules/s-2/edit')
+  })
+
+  it('alc-5gy acceptance 3: even two identical schedules (same start date too) have distinct names', async () => {
+    fake.respond = (c) =>
+      c.table === 'recurring_schedules' && c.action === 'select'
+        ? { data: [SCHEDULE, { ...SCHEDULE, id: 's-2' }], error: null }
+        : { data: [], error: null }
+    renderWithProviders(<Schedules />)
+
+    await screen.findAllByRole('link', { name: /^Edit/ })
+    const names = screen.getAllByRole('link', { name: /^Edit/ }).map((l) => l.getAttribute('aria-label'))
+    expect(new Set(names).size).toBe(2)
+  })
+
   it('links to the new-schedule form', async () => {
     renderWithProviders(<Schedules />)
     expect(await screen.findByRole('link', { name: '+ New Schedule' })).toHaveAttribute('href', '/schedules/new')

@@ -8,7 +8,12 @@ function isNoSignal(err: unknown): boolean {
 }
 
 /** `lead` is the sentence to open with, without a full stop, e.g. "Couldn't start Pat Lee". */
-export function failureMessage(lead: string, err: unknown): string {
+export function failureMessage(lead: string, err: unknown, options: { repeatIsSafe?: boolean } = {}): string {
+  // With no reply, an action may still have gone through. When the server answers a repeat with the
+  // first result (a convert), say so; otherwise the honest answer is that nothing was saved.
+  if (isNoSignal(err) && options.repeatIsSafe) {
+    return `${lead}. No signal, so it may or may not have been saved. Try again when you have signal: sending it again will not add it twice.`
+  }
   if (isNoSignal(err)) return `${lead}. No signal, so nothing was saved. Try again when you have signal.`
   const reason = err instanceof Error ? err.message.trim() : ''
   return `${lead}. Nothing was saved${reason ? ` (${reason})` : ''}. Try again.`

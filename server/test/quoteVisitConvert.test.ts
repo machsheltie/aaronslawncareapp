@@ -44,13 +44,15 @@ const config: Config = {
 
 // failJobInsert: the route's INSERT INTO jobs throws inside the transaction, after the customer
 // insert went through (a dropped connection, a constraint the request could not know about).
-async function setup(opts: { failJobInsert?: boolean } = {}) {
+async function setup(opts: { failJobInsert?: boolean | Error } = {}) {
   const db = await createTestDb({ business: true });
   dbs.push(db);
   await db.query('insert into app_users (email, password_hash) values ($1, $2)', [EMAIL, await hashPassword(PASSWORD)]);
   const failing = (tx: Db): Db => ({
     async query<R>(text: string, params?: unknown[]) {
-      if (opts.failJobInsert && /^\s*insert into jobs/i.test(text)) throw new Error('connection terminated unexpectedly');
+      if (opts.failJobInsert && /^\s*insert into jobs/i.test(text)) {
+        throw opts.failJobInsert instanceof Error ? opts.failJobInsert : new Error('connection terminated unexpectedly');
+      }
       return tx.query<R>(text, params);
     },
   });
@@ -358,4 +360,48 @@ test('the new links do not change the jobs <-> customers embeds /api/query uses 
   const schema = await loadSchema(db, QUERYABLE_TABLES);
   assert.deepEqual(schema.relations.jobs.customers, { kind: 'one', table: 'customers', localCol: 'customer_id', foreignCol: 'id' });
   assert.deepEqual(schema.relations.customers.jobs, { kind: 'many', table: 'jobs', localCol: 'id', foreignCol: 'customer_id' });
+});
+
+// --- 4. alc-5gy: retries and lock failures ----------------------------------------------------
+
+test('alc-5gy: a retry whose body is invalid (a field cleared) still returns the first result, not a 400', async () => {
+  const { db, convert } = await setup();
+  const visitId = await insertQuoteVisit(db);
+  const first = await convert(visitId, body());
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+
+  const retry = await convert(visitId, body({ scheduled_date: 'next week' }, { name: '' }));
+  assert.equal(retry.status, 200, JSON.stringify(retry.json));
+  assert.equal(retry.json.data.customer.id, first.json.data.customer.id);
+  assert.equal(retry.json.data.job.id, first.json.data.job.id);
+  assert.equal(await count(db, 'customers'), 1);
+});
+
+test('alc-5gy: an invalid body on a first convert is still a 400 and writes nothing', async () => {
+  const { db, convert } = await setup();
+  const visitId = await insertQuoteVisit(db);
+  const r = await convert(visitId, body({}, { name: '' }));
+  assert.equal(r.status, 400, JSON.stringify(r.json));
+  await assertUntouched(db, visitId);
+});
+
+const pgError = (code: string, message: string) => Object.assign(new Error(message), { code, severity: 'ERROR' });
+
+test('alc-5gy: a deadlock or serialization failure answers 503 (retry later), not 400, and rolls back', async () => {
+  for (const [code, message] of [['40P01', 'deadlock detected'], ['40001', 'could not serialize access']] as const) {
+    const { db, convert } = await setup({ failJobInsert: pgError(code, message) });
+    const visitId = await insertQuoteVisit(db);
+    const r = await convert(visitId, body());
+    assert.equal(r.status, 503, `${code}: ${JSON.stringify(r.json)}`);
+    assert.equal(r.json.error.code, 'DB_UNAVAILABLE');
+    await assertUntouched(db, visitId);
+  }
+});
+
+test('alc-5gy: a value the database refuses (class 22 data exception) is still a 400', async () => {
+  const { db, convert } = await setup({ failJobInsert: pgError('22003', 'numeric field overflow') });
+  const visitId = await insertQuoteVisit(db);
+  const r = await convert(visitId, body());
+  assert.equal(r.status, 400, JSON.stringify(r.json));
+  await assertUntouched(db, visitId);
 });

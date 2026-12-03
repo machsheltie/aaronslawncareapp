@@ -482,13 +482,15 @@ describe('MyDay Won — Add to Schedule converts in one request (alc-34e)', () =
     expect(refetchJobs).not.toHaveBeenCalled()
   })
 
-  it('with no signal, the alert says nothing was saved because there is no signal', async () => {
+  it('with no signal, the alert says there is no signal and the add may or may not have gone through', async () => {
     fetchMock.mockRejectedValue(noSignal())
     await submitConvert()
 
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent("Couldn't add Pat Lee to the schedule")
     expect(alert).toHaveTextContent('No signal')
+    expect(alert).toHaveTextContent('may or may not have been saved')
+    expect(alert).not.toHaveTextContent(/nothing was saved/i)
     expect(screen.getByRole('heading', { name: 'Add to Schedule' })).toBeInTheDocument()
   })
 

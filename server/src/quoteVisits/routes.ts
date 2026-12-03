@@ -99,7 +99,7 @@ async function one(tx: Db, text: string, params: unknown[]): Promise<Row | null>
   return (await tx.query<Row>(text, params)).rows[0] ?? null;
 }
 
-async function convert(tx: Db, id: string, input: { customer: CustomerInput; job: JobInput }) {
+async function convert(tx: Db, id: string, body: unknown) {
   const visit = await one(
     tx,
     `select id, job_type, status, deleted_at, converted_customer_id, converted_job_id
@@ -116,6 +116,8 @@ async function convert(tx: Db, id: string, input: { customer: CustomerInput; job
     return { customer, job };
   }
 
+  // Checked only now: a retry whose body is no longer valid still gets the first result, above.
+  const input = parseBody(body);
   if (visit.deleted_at) throw new HttpError(404, 'NOT_FOUND', 'Quote visit not found');
   if (!OPEN_STATUSES.has(visit.status as string)) {
     throw new HttpError(409, 'QUOTE_VISIT_CLOSED', `This quote visit is already ${visit.status}, so it can't be converted`);
@@ -151,12 +153,17 @@ export function registerQuoteVisitRoutes(r: Router, deps: { db: TxDb }): void {
     async (ctx) => {
       const id = ctx.params.id;
       if (!UUID_RE.test(id)) throw new HttpError(404, 'NOT_FOUND', 'Quote visit not found');
-      const input = parseBody(ctx.body);
       try {
-        const data = await deps.db.transaction((tx) => convert(tx, id, input));
+        const data = await deps.db.transaction((tx) => convert(tx, id, ctx.body));
         return { status: 200, json: { data } };
       } catch (e) {
         if (e instanceof HttpError) throw e;
+        // A deadlock or serialization failure (class 40) is the database's, not the request's: the
+        // transaction rolled back, so asking again is safe.
+        if (isPgError(e) && e.code.startsWith('40')) {
+          console.error('quote visit convert rolled back:', e.code);
+          throw new HttpError(503, 'DB_UNAVAILABLE', 'Database unavailable');
+        }
         // A value the database refused (an impossible date, a price too large): the request's fault.
         if (isPgError(e) && CLIENT_CLASSES.has(e.code.slice(0, 2))) throw new HttpError(400, e.code, e.message);
         console.error('quote visit convert failed:', e);

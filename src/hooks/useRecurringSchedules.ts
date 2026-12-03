@@ -2,7 +2,13 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import type { MutationNetworkOptions } from '@/lib/queryClient'
 import { todayInLouisville } from '@/lib/dates'
-import { generateJobsForSchedule as generate, datesTheScheduleNeeds, type GeneratorStore } from '@/lib/generateJobs'
+import {
+  generateJobsForSchedule as generate,
+  datesTheScheduleNeeds,
+  reviveNeededVisits,
+  type GeneratorStore,
+  type UpcomingVisit,
+} from '@/lib/generateJobs'
 import type { Database } from '@/types/supabase'
 
 type RecurringSchedule = Database['public']['Tables']['recurring_schedules']['Row']
@@ -270,8 +276,20 @@ export async function updateRecurringSchedule(id: string, changes: ScheduleChang
       }
     }
     // The stale visits get the new values too, before they are cancelled: a note they carry must
-    // match the schedule's, so a later revive can tell it from a note written on the visit.
-    if (updatesVisits) await updateVisits(id, today, target, editable.map((v) => v.id), visitValues)
+    // match the schedule's, so a later revive can tell it from a note written on the visit. The
+    // schedule's notes only go to a visit that still carries the schedule's previous notes (or none):
+    // a note written on the visit is never overwritten.
+    if (updatesVisits) {
+      if ('notes' in visitValues) {
+        const follows = editable.filter((v) => followsScheduleNote(v.notes, current.notes))
+        const own = editable.filter((v) => !followsScheduleNote(v.notes, current.notes))
+        const { notes: _own, ...withoutNotes } = visitValues
+        await updateVisits(id, today, target, follows.map((v) => v.id), visitValues)
+        if (Object.keys(withoutNotes).length > 0) await updateVisits(id, today, target, own.map((v) => v.id), withoutNotes)
+      } else {
+        await updateVisits(id, today, target, editable.map((v) => v.id), visitValues)
+      }
+    }
     // Cancelled with a reason, not left bare: the row keeps its (schedule, date) slot, and a later
     // edit that needs the date again must be able to tell it from a skip or a visit cancelled by hand.
     await updateVisits(id, today, EDIT_SCHEDULED, stale.map((v) => v.id), { status: 'cancelled', cancel_reason: 'schedule_edit' })
@@ -280,15 +298,18 @@ export async function updateRecurringSchedule(id: string, changes: ScheduleChang
   // An edit-cancelled visit keeps the note it has until it comes back. A visit that only had the
   // schedule's old note takes the new one now; a note written on the visit is never overwritten.
   if ('notes' in saved) await syncEditCancelledNotes(id, today, current.notes, merged.notes)
-  // Brought back (from any save, as the generator does) carrying the schedule's values as they are
-  // after this edit, since the visit missed every update made while it was cancelled.
-  await reviveFor(merged, today)
-
   const { error: saveError } = await api
     .from('recurring_schedules')
     .update(patternMoves ? { ...saved, last_generated_date: null } : saved)
     .eq('id', id)
   if (saveError) throw saveError
+
+  // Brought back (from any save, as the generator does) carrying the schedule's values as they are
+  // after this edit, since the visit missed every update made while it was cancelled. After the
+  // save, not before: a failed save then leaves visits that still match the saved row (the
+  // dates the edit cancelled come back on the next generation or save), never visits on a pattern
+  // the row does not have. If this step fails the row is saved and a retry or the generator finishes.
+  await reviveFor(merged, today)
 
   // After a new frequency or start date the marker was cleared, so this generates from the next due
   // date of the new pattern; after a later end date it carries on past the old marker. If it
@@ -297,21 +318,23 @@ export async function updateRecurringSchedule(id: string, changes: ScheduleChang
   return { ...current, ...saved } as RecurringSchedule
 }
 
-// Brings back the edit-cancelled visits a schedule needs, if it is active (a paused schedule's
-// visits come back on resume; a one-time schedule has no pattern).
+// Brings back the edit-cancelled visits an active schedule needs. A paused schedule's visits come back on resume; a one-time schedule has no pattern.
 async function reviveFor(schedule: RecurringSchedule, today: string) {
   if (schedule.paused_at || schedule.frequency === 'one_time') return
   const skips = await generatorStore.skipDates(schedule.id)
-  const needed = datesTheScheduleNeeds(schedule, skips, today)
-  if (needed.length > 0) await generatorStore.reviveEditCancelled(schedule, new Set(needed), today)
+  await reviveNeededVisits(generatorStore, schedule, skips, today, await generatorStore.upcomingVisits([schedule.id], today))
 }
 
 const blank = (note: string | null | undefined) => !note || note.trim() === ''
 
+// A visit note that is just the schedule's note as it was (or empty when the schedule had none).
+const followsScheduleNote = (visitNote: string | null, scheduleNote: string | null) =>
+  blank(scheduleNote) ? blank(visitNote) : visitNote === scheduleNote
+
 // Moves the edit-cancelled visits that still carry the schedule's old note to its new note.
 async function syncEditCancelledNotes(scheduleId: string, today: string, oldNote: string | null, newNote: string | null) {
   const cancelled = await futureVisits(scheduleId, today, EDIT_CANCELLED)
-  const ids = cancelled.filter((v) => (blank(oldNote) ? blank(v.notes) : v.notes === oldNote)).map((v) => v.id)
+  const ids = cancelled.filter((v) => followsScheduleNote(v.notes, oldNote)).map((v) => v.id)
   await updateVisits(scheduleId, today, EDIT_CANCELLED, ids, { notes: newNote })
 }
 
@@ -489,8 +512,23 @@ export const generatorStore: GeneratorStore = {
     const { error } = await api.from('recurring_schedules').update({ last_generated_date: date }).eq('id', scheduleId)
     if (error) throw error
   },
-  async reviveEditCancelled(schedule, dates, today) {
-    const cancelled = (await futureVisits(schedule.id, today, EDIT_CANCELLED)).filter((v) => dates.has(v.scheduled_date))
+  async upcomingVisits(scheduleIds, today) {
+    const found: UpcomingVisit[] = []
+    for (let i = 0; i < scheduleIds.length; i += ID_BATCH) {
+      const { data, error } = await api
+        .from('jobs')
+        .select('id, recurring_schedule_id, scheduled_date, status, cancel_reason, notes, is_rescheduled')
+        .in('recurring_schedule_id', scheduleIds.slice(i, i + ID_BATCH))
+        .in('status', ['scheduled', 'cancelled'])
+        .gte('scheduled_date', today)
+        .is('deleted_at', null)
+      if (error) throw error
+      found.push(...((data ?? []) as UpcomingVisit[]))
+    }
+    return found
+  },
+  async reviveEditCancelled(schedule, dates, today, visits) {
+    const cancelled = visits.filter((v) => v.status === 'cancelled' && v.cancel_reason === 'schedule_edit' && dates.has(v.scheduled_date))
     if (cancelled.length === 0) return
     const invoiced = await invoicedVisits(cancelled.map((v) => v.id))
     const wanted = cancelled.filter((v) => !invoiced.has(v.id))
@@ -511,8 +549,8 @@ export const generatorStore: GeneratorStore = {
 }
 
 // Generate jobs for a schedule, 4 weeks ahead (see lib/generateJobs.ts). Throws on failure.
-function generateJobsForSchedule(schedule: RecurringSchedule) {
-  return generate(generatorStore, schedule, todayInLouisville())
+function generateJobsForSchedule(schedule: RecurringSchedule, upcoming?: readonly UpcomingVisit[]) {
+  return generate(generatorStore, schedule, todayInLouisville(), upcoming)
 }
 
 // Creating or resuming a schedule has already succeeded when generation runs. If generation
@@ -540,11 +578,16 @@ export function useGenerateUpcomingJobs(options?: MutationNetworkOptions) {
       if (error) throw error
       if (!schedules) return
 
+      // One jobs lookup for every schedule (not one each), then each schedule gets its own visits.
+      const upcoming = await generatorStore.upcomingVisits(schedules.map((s: { id: string }) => s.id), todayInLouisville())
+      const byScheduleId = new Map<string, UpcomingVisit[]>()
+      for (const v of upcoming) byScheduleId.set(v.recurring_schedule_id, [...(byScheduleId.get(v.recurring_schedule_id) ?? []), v])
+
       // One schedule failing must not stop the others; report after all have been tried.
       const failures: unknown[] = []
       for (const schedule of schedules) {
         try {
-          await generateJobsForSchedule(schedule as RecurringSchedule)
+          await generateJobsForSchedule(schedule as RecurringSchedule, byScheduleId.get(schedule.id) ?? [])
         } catch (e) {
           failures.push(e)
         }
