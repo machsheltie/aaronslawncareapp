@@ -5,7 +5,7 @@ import { useJobs, useUpdateJob, useConvertQuoteVisit, useRescheduleJob, SERVICE_
 import { useTodayReminders, useCompleteReminder } from '@/hooks/useReminders'
 import FollowUpForm from '@/components/FollowUpForm'
 import PaymentMethodModal from '@/components/payments/PaymentMethodModal'
-import PaymentForm from '@/components/payments/PaymentForm'
+import PaymentForm, { type PaymentResultStatus } from '@/components/payments/PaymentForm'
 import type { InvoiceWithCustomer } from '@/hooks/useInvoices'
 import { useQueryClient } from '@tanstack/react-query'
 import { useGenerateUpcomingJobs } from '@/hooks/useRecurringSchedules'
@@ -652,7 +652,11 @@ export default function MyDay() {
                 Payment — {cardPaymentInvoice.invoice_number}
               </h3>
               <button
-                onClick={() => setCardPaymentInvoice(null)}
+                onClick={() => {
+                  // Closed with × (perhaps after a charge): refresh invoices as Done does (alc-yk8).
+                  setCardPaymentInvoice(null)
+                  queryClient.invalidateQueries({ queryKey: ['invoices'] })
+                }}
                 className="text-gray-400 hover:text-gray-600 text-xl"
                 aria-label="Close"
               >
@@ -661,7 +665,9 @@ export default function MyDay() {
             </div>
             <PaymentForm
               invoice={cardPaymentInvoice}
-              onSuccess={() => {
+              // alc-yk8: called when Aaron taps Done on the result PaymentForm shows (paid, bank
+              // payment submitted, or bank account to verify); the invoice page shows the rest.
+              onSuccess={(_status: PaymentResultStatus) => {
                 setCardPaymentInvoice(null)
                 queryClient.invalidateQueries({ queryKey: ['invoices'] })
               }}

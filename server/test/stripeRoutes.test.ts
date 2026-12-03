@@ -1782,6 +1782,67 @@ test('record-payment: the invoice paid by the webhook during the void is 409 and
   assert.equal(row.payment_method, 'ach');
 });
 
+// ---------- alc-yk8 round 2: record-payment and a card or bank payment taken in the app ----------
+// Stripe can be further along than the webhook has told the invoice: the popup closed mid-charge, the
+// page was reloaded, or a bank account waits days on microdeposits. Cash recorded then would be a
+// second payment, so the stored PaymentIntent is asked first.
+
+const IN_APP_PAID = 'Stripe has already taken a card or bank payment for this invoice. It changes to Paid when Stripe confirms it. Nothing was recorded.';
+const IN_APP_PENDING = 'A card or bank payment for this invoice is still going through Stripe. Nothing was recorded.';
+const IN_APP_UNKNOWN = 'Could not check the card or bank payment taken for this invoice with Stripe, so nothing was recorded. Please try again.';
+
+test('alc-yk8: record-payment refuses while the stored payment intent is processing, awaiting verification or succeeded (409, nothing changed, no void)', async () => {
+  const { db, fake, recordPayment } = await setup();
+  const customer = await insertCustomer(db);
+  const expected: Record<string, string> = { processing: IN_APP_PENDING, requires_action: IN_APP_PENDING, succeeded: IN_APP_PAID };
+  for (const [piStatus, error] of Object.entries(expected)) {
+    for (const payment_status of ['unpaid', 'failed']) {
+      const invoice = await insertInvoice(db, customer, { payment_status, stripe_invoice_id: 'in_open' });
+      await setRow(db, invoice, { stripe_payment_intent_id: 'pi_app', stripe_payment_status: 'requires_payment_method' });
+      const before = await invoiceRow(db, invoice);
+      fake.calls.length = 0;
+      fake.state.piStatus = piStatus;
+      assert.deepEqual(await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' }), { status: 409, json: { error } }, `${piStatus}/${payment_status}`);
+      assert.deepEqual(await invoiceRow(db, invoice), before, `${piStatus}/${payment_status}`);
+      // Asked Stripe about the intent, and left the texted link alone.
+      assert.deepEqual(fake.calls.map((c) => [c.method, c.args[0]]), [['paymentIntents.retrieve', 'pi_app']]);
+    }
+  }
+});
+
+test('alc-yk8: record-payment records cash when the stored intent never took money, or Stripe does not know it', async () => {
+  const { db, fake, recordPayment } = await setup();
+  const customer = await insertCustomer(db);
+  for (const piStatus of ['requires_payment_method', 'requires_confirmation', 'canceled', 'unknown to Stripe']) {
+    const invoice = await insertInvoice(db, customer, { payment_status: 'failed' });
+    await setRow(db, invoice, { stripe_payment_intent_id: 'pi_old', stripe_payment_status: 'failed' });
+    fake.state.piStatus = piStatus;
+    fake.state.retrieveError =
+      piStatus === 'unknown to Stripe' ? Object.assign(new Error("No such payment_intent: 'pi_old'"), { code: 'resource_missing' }) : null;
+    const res = await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' });
+    assert.equal(res.status, 200, piStatus);
+    const row = await invoiceRow(db, invoice);
+    assert.equal(row.payment_status, 'paid', piStatus);
+    assert.equal(row.payment_method, 'cash', piStatus);
+  }
+  // An invoice with no in-app payment never asks Stripe about intents.
+  fake.calls.length = 0;
+  fake.state.retrieveError = null;
+  const plain = await insertInvoice(db, customer);
+  assert.equal((await recordPayment({ invoiceId: plain, paymentMethod: 'check' })).status, 200);
+  assert.deepEqual(fake.find('paymentIntents.retrieve'), []);
+});
+
+test('alc-yk8: record-payment fails closed when Stripe cannot say what the stored intent did (502, nothing changed)', async () => {
+  const { db, fake, recordPayment } = await setup();
+  const invoice = await insertInvoice(db, await insertCustomer(db));
+  await setRow(db, invoice, { stripe_payment_intent_id: 'pi_app', stripe_payment_status: 'requires_payment_method' });
+  const before = await invoiceRow(db, invoice);
+  fake.state.retrieveError = Object.assign(new Error('Stripe is down'), { type: 'StripeConnectionError' });
+  assert.deepEqual(await recordPayment({ invoiceId: invoice, paymentMethod: 'cash' }), { status: 502, json: { error: IN_APP_UNKNOWN } });
+  assert.deepEqual(await invoiceRow(db, invoice), before);
+});
+
 test('delete-invoice: voids the open Stripe invoice first, then soft-deletes the row', async () => {
   const { db, fake, deleteInvoice } = await setup();
   const invoice = await insertInvoice(db, await insertCustomer(db), { stripe_invoice_id: 'in_open' });

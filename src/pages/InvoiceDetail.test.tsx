@@ -1,7 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { screen, waitFor, within } from '@testing-library/react'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Routes, Route } from 'react-router-dom'
+import type { ReactNode } from 'react'
 
 // alc-a3h: the invoice page shows a Stripe payment that arrived for a settled invoice, and Mark Paid
 // / Delete show the server's error when the texted Stripe invoice cannot be voided.
@@ -14,6 +15,12 @@ const state = vi.hoisted(() => ({
   invoke: [] as Array<{ name: string; body: unknown }>,
   writes: [] as string[],
   invokeReply: null as null | { status: number; body: unknown },
+  // alc-yk8: each invoice read takes the next queued row (the last one repeats), and is counted.
+  invoiceQueue: [] as Array<Record<string, unknown>>,
+  invoiceReads: 0,
+  confirmResult: {} as Record<string, unknown>,
+  // alc-yk8 round 2: when set, confirmPayment waits for it (Stripe still processing).
+  confirmGate: null as null | Promise<void>,
 }))
 
 vi.mock('@/lib/api', () => {
@@ -27,8 +34,14 @@ vi.mock('@/lib/api', () => {
         return b
       }
     }
-    b.then = (ok: (v: unknown) => unknown, bad?: (e: unknown) => unknown) =>
-      Promise.resolve({ data: table === 'invoices' ? state.invoice : null, error: null }).then(ok, bad)
+    b.then = (ok: (v: unknown) => unknown, bad?: (e: unknown) => unknown) => {
+      if (table === 'invoices') {
+        state.invoiceReads++
+        if (state.invoiceQueue.length > 1) state.invoice = state.invoiceQueue.shift()!
+        else if (state.invoiceQueue.length === 1) state.invoice = state.invoiceQueue[0]
+      }
+      return Promise.resolve({ data: table === 'invoices' ? state.invoice : null, error: null }).then(ok, bad)
+    }
     return b
   }
   return {
@@ -49,7 +62,20 @@ vi.mock('@/lib/api', () => {
     },
   }
 })
-vi.mock('@/lib/stripe', () => ({ stripePromise: null }))
+vi.mock('@/lib/stripe', () => ({ stripePromise: Promise.resolve({}) }))
+// alc-yk8: the real Stripe bindings load Stripe.js from the network. confirmPayment resolves with
+// what Stripe documents for the outcome under test.
+vi.mock('@stripe/react-stripe-js', () => ({
+  Elements: ({ children }: { children: ReactNode }) => <>{children}</>,
+  PaymentElement: () => <div data-testid="payment-element" />,
+  useStripe: () => ({
+    confirmPayment: async () => {
+      if (state.confirmGate) await state.confirmGate
+      return state.confirmResult
+    },
+  }),
+  useElements: () => ({}),
+}))
 vi.mock('@/lib/generateInvoicePdf', () => ({ downloadInvoicePdf: () => {} }))
 
 import InvoiceDetail from '@/pages/InvoiceDetail'
@@ -93,6 +119,14 @@ beforeEach(() => {
   state.invoke = []
   state.writes = []
   state.invokeReply = null
+  state.invoiceQueue = []
+  state.invoiceReads = 0
+  state.confirmResult = {}
+  state.confirmGate = null
+})
+
+afterEach(() => {
+  vi.useRealTimers()
 })
 
 describe('InvoiceDetail payment conflict (alc-a3h)', () => {
@@ -269,5 +303,233 @@ describe('InvoiceDetail Text Invoice (alc-lwo)', () => {
     expect(state.invoke).toEqual([{ name: 'send-invoice-sms', body: { existingInvoiceId: ID } }])
     expect(decodeURIComponent(clicked[0])).toContain(NEW_LINK)
     expect(decodeURIComponent(clicked[0])).not.toContain('in_texted')
+  })
+})
+
+describe('InvoiceDetail after a card or bank payment in the app (alc-yk8)', () => {
+  const ACTIONS = ['Mark Paid', /Text Invoice/, /Collect Payment/] as const
+  const CONFIRMING = 'Confirming payment…'
+
+  // Real timers while the form is filled in; fake ones from the moment the result is dismissed,
+  // so the 3 s polls and the 60 s limit can be stepped through.
+  async function payInApp(status: string, close: 'Done' | 'Close' = 'Done') {
+    const user = userEvent.setup()
+    state.confirmResult = { paymentIntent: { id: 'pi_app', status } }
+    state.invokeReply = { status: 200, body: { clientSecret: 'pi_app_secret_test' } }
+    const rendered = renderPage()
+    await user.click(await screen.findByRole('button', { name: /Collect Payment/ }))
+    await user.click(screen.getByRole('button', { name: 'Continue to Payment' }))
+    await user.click(await screen.findByRole('button', { name: 'Pay $80.00' }))
+    await screen.findByRole('button', { name: 'Done' })
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: close }))
+    return rendered
+  }
+  // react-query hands a poll's result to React through setTimeout(cb, 0), which the fake clock
+  // runs 1 ms later when it is set during a tick. Step a few extra milliseconds after each advance
+  // so that result renders (a few ms against 3 s polls and the 60 s limit).
+  const tick = async (ms: number) => {
+    await act(() => vi.advanceTimersByTimeAsync(ms))
+    for (let i = 0; i < 3; i++) await act(() => vi.advanceTimersByTimeAsync(1))
+  }
+
+  it("polls every 3 s showing 'Confirming payment…' with no payment actions, then shows Paid and stops at 3 fetches", async () => {
+    state.invoiceQueue = [invoice(), invoice(), invoice({ payment_status: 'paid', payment_method: 'credit_card', amount_paid: 80 })]
+    await payInApp('succeeded')
+    expect(state.invoiceReads).toBe(1)
+
+    // The modal is gone and the page says Stripe is confirming; nothing can be paid twice meanwhile.
+    expect(screen.queryByRole('heading', { name: /Payment — / })).not.toBeInTheDocument()
+    expect(screen.getByText(CONFIRMING)).toBeVisible()
+    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+
+    await tick(3000)
+    expect(state.invoiceReads).toBe(2)
+    expect(screen.getByText(CONFIRMING)).toBeVisible()
+    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+
+    await tick(3000)
+    expect(state.invoiceReads).toBe(3)
+    expect(screen.getByText('Paid')).toBeVisible()
+    expect(screen.queryByText('Unpaid')).not.toBeInTheDocument()
+    expect(screen.queryByText(CONFIRMING)).not.toBeInTheDocument()
+
+    await tick(30_000)
+    expect(state.invoiceReads).toBe(3)
+  })
+
+  it('once Stripe confirms, the cached invoice list is marked stale so it shows Paid too, without refetching this page again', async () => {
+    state.invoiceQueue = [invoice(), invoice({ payment_status: 'paid', payment_method: 'credit_card', amount_paid: 80 })]
+    const { queryClient } = await payInApp('succeeded')
+    // The invoice list as cached before the payment (the app keeps it fresh for 5 minutes).
+    const LIST_KEY = ['invoices', { status: undefined }]
+    queryClient.setQueryData(LIST_KEY, [invoice()])
+    expect(queryClient.getQueryState(LIST_KEY)?.isInvalidated).toBe(false)
+
+    await tick(3000)
+    expect(screen.getByText('Paid')).toBeVisible()
+    expect(queryClient.getQueryState(LIST_KEY)?.isInvalidated).toBe(true)
+    await tick(30_000)
+    expect(state.invoiceReads).toBe(2)
+  })
+
+  it("after 60 s still unpaid, says 'Stripe is still confirming this payment', advises against Mark Paid, and stops polling", async () => {
+    state.invoiceQueue = [invoice()]
+    await payInApp('succeeded')
+
+    await tick(30_000)
+    expect(state.invoiceReads).toBeGreaterThan(5)
+    expect(screen.getByText(CONFIRMING)).toBeVisible()
+
+    await tick(30_000)
+    const reads = state.invoiceReads
+    expect(screen.getByText('Stripe is still confirming this payment')).toBeVisible()
+    expect(screen.getByText(/Don.t mark it paid by hand/)).toBeVisible()
+    expect(screen.queryByText(CONFIRMING)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Mark Paid' })).not.toBeInTheDocument()
+
+    await tick(60_000)
+    expect(state.invoiceReads).toBe(reads)
+  })
+
+  it('a bank payment: polling ends when the webhook marks it processing, and the 3-5 day notice shows', async () => {
+    state.invoiceQueue = [invoice(), invoice({ payment_status: 'processing', stripe_payment_status: 'processing' })]
+    await payInApp('processing')
+    expect(screen.getByText(CONFIRMING)).toBeVisible()
+
+    await tick(3000)
+    expect(state.invoiceReads).toBe(2)
+    expect(screen.getByText('Bank payment in progress')).toBeVisible()
+    expect(screen.queryByText(CONFIRMING)).not.toBeInTheDocument()
+
+    await tick(30_000)
+    expect(state.invoiceReads).toBe(2)
+  })
+
+  it('alc-1ev finding: after paying a failed invoice, the failed banner and Mark Paid are hidden while Stripe confirms', async () => {
+    const failed = invoice({ payment_status: 'failed', stripe_payment_status: 'failed' })
+    state.invoiceQueue = [failed, failed, invoice({ payment_status: 'paid', payment_method: 'credit_card', amount_paid: 80 })]
+    await payInApp('succeeded')
+
+    expect(screen.getByText(CONFIRMING)).toBeVisible()
+    expect(screen.queryByText('The last payment attempt failed')).not.toBeInTheDocument()
+    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+
+    await tick(3000)
+    expect(screen.queryByText('The last payment attempt failed')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Mark Paid' })).not.toBeInTheDocument()
+
+    await tick(3000)
+    expect(screen.getByText('Paid')).toBeVisible()
+  })
+
+  it('once the webhook has moved the invoice on, a later failure shows the failed banner and actions again', async () => {
+    const processing = invoice({ payment_status: 'processing', stripe_payment_status: 'processing' })
+    state.invoiceQueue = [invoice(), processing]
+    const { queryClient } = await payInApp('processing')
+    await tick(3000)
+    expect(screen.getByText('Bank payment in progress')).toBeVisible()
+
+    // Days later in the same session the bank returns the debit and the webhook marks it failed.
+    state.invoiceQueue = [invoice({ payment_status: 'failed', stripe_payment_status: 'failed' })]
+    await act(() => queryClient.invalidateQueries({ queryKey: ['invoices'] }))
+    await tick(0)
+    expect(screen.getByText('The last payment attempt failed')).toBeVisible()
+    expect(screen.queryByText(CONFIRMING)).not.toBeInTheDocument()
+    expect(screen.queryByText('Stripe is still confirming this payment')).not.toBeInTheDocument()
+    for (const name of ACTIONS) expect(screen.getByRole('button', { name })).toBeVisible()
+  })
+
+  it('closing the popup with × after the result also waits for Stripe instead of showing Mark Paid', async () => {
+    state.invoiceQueue = [invoice()]
+    await payInApp('succeeded', 'Close')
+    expect(screen.getByText(CONFIRMING)).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Mark Paid' })).not.toBeInTheDocument()
+  })
+
+  it('a bank account awaiting verification says the customer needs to verify, hides the payment actions and does not poll', async () => {
+    state.invoiceQueue = [invoice()]
+    await payInApp('requires_action')
+
+    expect(screen.getByText(/needs to verify/)).toBeVisible()
+    expect(screen.queryByText(CONFIRMING)).not.toBeInTheDocument()
+    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+
+    await tick(30_000)
+    expect(state.invoiceReads).toBe(1)
+  })
+
+  // alc-yk8 round 2: Stacey closes the popup with × while Stripe is still processing the charge.
+  async function closeWhileProcessing(result: Record<string, unknown>) {
+    const user = userEvent.setup()
+    let release!: () => void
+    state.confirmGate = new Promise<void>((r) => (release = r))
+    state.confirmResult = result
+    state.invokeReply = { status: 200, body: { clientSecret: 'pi_app_secret_test' } }
+    renderPage()
+    await user.click(await screen.findByRole('button', { name: /Collect Payment/ }))
+    await user.click(screen.getByRole('button', { name: 'Continue to Payment' }))
+    await user.click(await screen.findByRole('button', { name: 'Pay $80.00' }))
+    await screen.findByRole('button', { name: 'Processing...' })
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    return async () => {
+      await act(async () => release())
+      await tick(0)
+    }
+  }
+
+  it('round 2: × while Stripe is processing a charge that then succeeds: the page confirms and polls, with no Mark Paid or Collect Payment', async () => {
+    state.invoiceQueue = [invoice(), invoice(), invoice({ payment_status: 'paid', payment_method: 'credit_card', amount_paid: 80 })]
+    const stripeAnswers = await closeWhileProcessing({ paymentIntent: { id: 'pi_app', status: 'succeeded' } })
+
+    // The popup is gone, the charge is still in flight: no second way to take or record a payment.
+    expect(screen.queryByRole('heading', { name: /Payment — / })).not.toBeInTheDocument()
+    expect(screen.getByText(CONFIRMING)).toBeVisible()
+    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+
+    await stripeAnswers()
+    expect(screen.getByText(CONFIRMING)).toBeVisible()
+    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+
+    await tick(3000)
+    expect(state.invoiceReads).toBe(2)
+    expect(screen.queryByRole('button', { name: 'Mark Paid' })).not.toBeInTheDocument()
+    await tick(3000)
+    expect(state.invoiceReads).toBe(3)
+    expect(screen.getByText('Paid')).toBeVisible()
+    await tick(30_000)
+    expect(state.invoiceReads).toBe(3)
+  })
+
+  it('round 2: × while processing, then Stripe declines the card: no money moved, so the payment actions come back', async () => {
+    state.invoiceQueue = [invoice()]
+    const stripeAnswers = await closeWhileProcessing({ error: { type: 'card_error', message: 'Your card was declined.' } })
+    expect(screen.getByText(CONFIRMING)).toBeVisible()
+
+    await stripeAnswers()
+    expect(screen.queryByText(CONFIRMING)).not.toBeInTheDocument()
+    for (const name of ACTIONS) expect(screen.getByRole('button', { name })).toBeVisible()
+  })
+
+  it('round 2: × while processing, then Stripe says the bank account needs verifying: the verification notice shows', async () => {
+    state.invoiceQueue = [invoice()]
+    const stripeAnswers = await closeWhileProcessing({ paymentIntent: { id: 'pi_app', status: 'requires_action' } })
+    await stripeAnswers()
+    expect(screen.getByText(/needs to verify/)).toBeVisible()
+    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+  })
+
+  it('round 2: while the popup shows the result, the payment actions on the page are already gone', async () => {
+    const user = userEvent.setup()
+    state.invoice = invoice()
+    state.confirmResult = { paymentIntent: { id: 'pi_app', status: 'succeeded' } }
+    state.invokeReply = { status: 200, body: { clientSecret: 'pi_app_secret_test' } }
+    renderPage()
+    await user.click(await screen.findByRole('button', { name: /Collect Payment/ }))
+    await user.click(screen.getByRole('button', { name: 'Continue to Payment' }))
+    await user.click(await screen.findByRole('button', { name: 'Pay $80.00' }))
+    await screen.findByRole('button', { name: 'Done' })
+    for (const name of ACTIONS) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
   })
 })

@@ -3,7 +3,7 @@ import { Link, useParams, useNavigate } from 'react-router-dom'
 import { useJob, useUpdateJob, useDeleteJob, useRescheduleJob, STATUS_OPTIONS, getServiceLabels, CANCELLED_BY_HAND } from '@/hooks/useJobs'
 import JobPhotos from '@/components/photos/JobPhotos'
 import PaymentMethodModal from '@/components/payments/PaymentMethodModal'
-import PaymentForm from '@/components/payments/PaymentForm'
+import PaymentForm, { type PaymentResultStatus } from '@/components/payments/PaymentForm'
 import type { InvoiceWithCustomer } from '@/hooks/useInvoices'
 import { useQueryClient } from '@tanstack/react-query'
 import { addDays, formatDate, todayInLouisville } from '@/lib/dates'
@@ -349,7 +349,11 @@ export default function JobDetail() {
                 Payment — {cardPaymentInvoice.invoice_number}
               </h3>
               <button
-                onClick={() => setCardPaymentInvoice(null)}
+                onClick={() => {
+                  // Closed with × (perhaps after a charge): refresh invoices as Done does (alc-yk8).
+                  setCardPaymentInvoice(null)
+                  queryClient.invalidateQueries({ queryKey: ['invoices'] })
+                }}
                 className="text-gray-400 hover:text-gray-600 text-xl"
                 aria-label="Close"
               >
@@ -358,7 +362,9 @@ export default function JobDetail() {
             </div>
             <PaymentForm
               invoice={cardPaymentInvoice}
-              onSuccess={() => {
+              // alc-yk8: called when Aaron taps Done on the result PaymentForm shows (paid, bank
+              // payment submitted, or bank account to verify); the invoice page shows the rest.
+              onSuccess={(_status: PaymentResultStatus) => {
                 setCardPaymentInvoice(null)
                 queryClient.invalidateQueries({ queryKey: ['invoices'] })
               }}

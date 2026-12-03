@@ -39,9 +39,11 @@ export function useInvoices(filters?: { status?: string; customerId?: string }) 
   })
 }
 
-export function useInvoice(id: string | undefined) {
+/** pollMs: refetch every pollMs while set (alc-yk8: after a payment, until Stripe's webhook lands). */
+export function useInvoice(id: string | undefined, { pollMs = false }: { pollMs?: number | false } = {}) {
   return useQuery({
     queryKey: ['invoices', id],
+    refetchInterval: pollMs,
     queryFn: async () => {
       if (!id) return null
       const { data, error } = await api

@@ -724,6 +724,35 @@ export function registerStripeRoutes(
     return outcome;
   }
 
+  // alc-yk8: a card or bank payment taken in the app can be further along at Stripe than the webhook
+  // has told the invoice (the popup closed mid-charge, the page reloaded, a bank account waiting on
+  // microdeposits). Recording cash then would be a second payment. A Reply means stop and send it.
+  async function inAppPaymentUnderway(invoiceId: string): Promise<Reply | null> {
+    const { rows } = await db.query<{ stripe_payment_intent_id: string | null }>(
+      'select stripe_payment_intent_id from invoices where id = $1',
+      [invoiceId],
+    );
+    const intentId = rows[0]?.stripe_payment_intent_id;
+    if (!intentId) return null;
+    const stripe = requireStripe();
+    let current: { status: string };
+    try {
+      current = await stripe.paymentIntents.retrieve(intentId);
+    } catch (err) {
+      // Unknown to Stripe (e.g. an id imported from another Stripe mode): it never took money here.
+      if (isObject(err) && err.code === 'resource_missing') return null;
+      console.error(`record-payment: could not check payment intent (invoice ${invoiceId}):`, errorMessage(err));
+      return fail(502, 'Could not check the card or bank payment taken for this invoice with Stripe, so nothing was recorded. Please try again.');
+    }
+    if (current.status === 'succeeded') {
+      return fail(409, 'Stripe has already taken a card or bank payment for this invoice. It changes to Paid when Stripe confirms it. Nothing was recorded.');
+    }
+    if (IN_PROGRESS.has(current.status)) {
+      return fail(409, 'A card or bank payment for this invoice is still going through Stripe. Nothing was recorded.');
+    }
+    return null;
+  }
+
   r.add(
     'POST',
     '/api/stripe/record-payment',
@@ -739,6 +768,8 @@ export function registerStripeRoutes(
       if (invoice.payment_status === 'paid') return fail(400, 'Invoice already paid');
       if (invoice.payment_status === 'processing') return fail(409, 'A payment for this invoice is already processing');
       if (invoice.payment_status === 'refunded') return fail(409, 'Invoice was refunded');
+      const underway = await inAppPaymentUnderway(invoiceId);
+      if (underway) return underway;
 
       const voided = await voidTextedInvoice('record-payment', invoiceId, invoice.stripe_invoice_id);
       if (typeof voided === 'object') return voided;

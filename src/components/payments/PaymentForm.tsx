@@ -1,12 +1,36 @@
 import { useState } from 'react'
 import { Elements, PaymentElement, useStripe, useElements } from '@stripe/react-stripe-js'
+import type { PaymentIntent, StripeError } from '@stripe/stripe-js'
 import { stripePromise } from '@/lib/stripe'
 import { api } from '@/lib/api'
 import type { InvoiceWithCustomer } from '@/hooks/useInvoices'
 
 type PaymentMethod = 'card' | 'us_bank_account'
 
-export default function PaymentForm({ invoice, onSuccess }: { invoice: InvoiceWithCustomer; onSuccess: () => void }) {
+/** The PaymentIntent status Stripe returned once the payment was confirmed (alc-yk8). */
+export type PaymentResultStatus = PaymentIntent.Status
+
+type StripeCallbacks = {
+  /** Called when Stacey taps Done on the result, with the PaymentIntent status. */
+  onSuccess: (status: PaymentResultStatus) => void
+  /**
+   * The payment was handed to Stripe (Pay pressed). From here money may move even if the popup is
+   * closed before Stripe answers, so the parent page must not offer another way to pay (alc-yk8).
+   */
+  onSubmitted?: () => void
+  /** Stripe answered with a PaymentIntent status. Fires even if the popup was closed meanwhile. */
+  onResult?: (status: PaymentResultStatus) => void
+  /** Stripe refused or could not confirm the payment; the form shows the error. */
+  onFailed?: (error: StripeError) => void
+}
+
+export default function PaymentForm({
+  invoice,
+  onSuccess,
+  onSubmitted,
+  onResult,
+  onFailed,
+}: { invoice: InvoiceWithCustomer } & StripeCallbacks) {
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('card')
   const [clientSecret, setClientSecret] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -103,7 +127,11 @@ export default function PaymentForm({ invoice, onSuccess }: { invoice: InvoiceWi
     >
       <CheckoutForm
         amount={Number(invoice.total)}
+        returnUrl={`${window.location.origin}/documents/invoices/${invoice.id}`}
         onSuccess={onSuccess}
+        onSubmitted={onSubmitted}
+        onResult={onResult}
+        onFailed={onFailed}
         onBack={() => setClientSecret(null)}
       />
     </Elements>
@@ -112,17 +140,22 @@ export default function PaymentForm({ invoice, onSuccess }: { invoice: InvoiceWi
 
 function CheckoutForm({
   amount,
+  returnUrl,
   onSuccess,
+  onSubmitted,
+  onResult,
+  onFailed,
   onBack,
 }: {
   amount: number
-  onSuccess: () => void
+  returnUrl: string
   onBack: () => void
-}) {
+} & StripeCallbacks) {
   const stripe = useStripe()
   const elements = useElements()
   const [processing, setProcessing] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [result, setResult] = useState<PaymentResultStatus | null>(null)
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -130,21 +163,31 @@ function CheckoutForm({
 
     setProcessing(true)
     setError(null)
+    onSubmitted?.()
 
-    const { error: submitError } = await stripe.confirmPayment({
+    // A redirect-based method leaves the app here and Stripe sends the browser back to this
+    // invoice's page (alc-yk8: it used to be /invoices, which the app has no route for).
+    const { error: submitError, paymentIntent } = await stripe.confirmPayment({
       elements,
-      confirmParams: {
-        return_url: `${window.location.origin}/invoices`,
-      },
+      confirmParams: { return_url: returnUrl },
       redirect: 'if_required',
     })
 
     if (submitError) {
       setError(submitError.message ?? 'Payment failed')
       setProcessing(false)
-    } else {
-      onSuccess()
+      onFailed?.(submitError)
+      return
     }
+    // alc-yk8: what Stripe says happened decides the message. The popup stays open until Done,
+    // so a card charge, a bank debit that takes days, and a bank account still to be verified
+    // never all look like the same silent close.
+    setResult(paymentIntent.status)
+    onResult?.(paymentIntent.status)
+  }
+
+  if (result) {
+    return <PaymentResult status={result} amount={amount} onDone={() => onSuccess(result)} />
   }
 
   return (
@@ -179,5 +222,51 @@ function CheckoutForm({
         </button>
       </div>
     </form>
+  )
+}
+
+const RESULT_COPY: Partial<Record<PaymentResultStatus, { title: string; body: string; tone: 'ok' | 'wait' }>> = {
+  succeeded: {
+    title: 'Payment received',
+    body: 'The payment went through. The invoice changes to Paid as soon as Stripe confirms it, usually within a few seconds.',
+    tone: 'ok',
+  },
+  processing: {
+    title: 'Bank payment submitted',
+    body: 'A bank payment takes 3-5 business days to clear. The invoice shows Processing until then, and changes to Paid on its own when it clears.',
+    tone: 'wait',
+  },
+  requires_action: {
+    title: 'Bank account not verified yet',
+    body: 'The customer needs to verify their bank account before this payment can go through. Stripe emails them how to confirm two small deposits, which arrive in 1-2 business days. Nothing is taken from the account until they do.',
+    tone: 'wait',
+  },
+}
+
+function PaymentResult({ status, amount, onDone }: { status: PaymentResultStatus; amount: number; onDone: () => void }) {
+  const copy = RESULT_COPY[status] ?? {
+    title: 'Payment sent to Stripe',
+    body: `Stripe reported the payment as "${status.replace(/_/g, ' ')}". Check the invoice before taking another payment.`,
+    tone: 'wait' as const,
+  }
+  const box = copy.tone === 'ok' ? 'bg-green-50 border-green-200' : 'bg-yellow-50 border-yellow-200'
+  const titleColor = copy.tone === 'ok' ? 'text-green-800' : 'text-yellow-900'
+  const bodyColor = copy.tone === 'ok' ? 'text-green-700' : 'text-yellow-800'
+  return (
+    <div className="space-y-4">
+      <div role="status" className={`rounded-lg border px-4 py-3 ${box}`}>
+        <p className={`font-semibold ${titleColor}`}>{copy.title}</p>
+        <p className={`mt-1 text-lg font-bold ${titleColor}`}>${amount.toFixed(2)}</p>
+        <p className={`mt-1 text-sm ${bodyColor}`}>{copy.body}</p>
+      </div>
+      <button
+        type="button"
+        onClick={onDone}
+        autoFocus
+        className="w-full bg-brand-green text-white py-3 rounded-md font-medium hover:bg-brand-accent transition-colors"
+      >
+        Done
+      </button>
+    </div>
   )
 }
