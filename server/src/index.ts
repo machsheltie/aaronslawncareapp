@@ -9,6 +9,7 @@ import { registerAuthRoutes } from './auth/routes.ts';
 import { loadTrustedDeviceSecret } from './auth/trustedDevice.ts';
 import { QUERYABLE_TABLES, loadSchema } from './query/schema.ts';
 import { registerQueryRoutes } from './query/routes.ts';
+import { registerQuoteVisitRoutes } from './quoteVisits/routes.ts';
 import { registerStorageRoutes } from './storage/routes.ts';
 import { registerStripeRoutes } from './stripe/routes.ts';
 import { createShutdown } from './shutdown.ts';
@@ -35,6 +36,7 @@ const app = createApp({
   routes: (r) => {
     registerAuthRoutes(r, { db, config, trustedDeviceSecret });
     registerQueryRoutes(r, { db, schema });
+    registerQuoteVisitRoutes(r, { db });
     registerStorageRoutes(r, { db, config });
     registerStripeRoutes(r, { db, config, stripe, publicOrigin: config.appOrigin });
   },

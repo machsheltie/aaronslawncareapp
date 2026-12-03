@@ -6,10 +6,10 @@ import type { Schema } from './schema.ts';
 const SQLSTATE = /^[0-9A-Z]{5}$/;
 // SQLSTATE classes caused by the request itself: data exception, integrity constraint,
 // transaction rollback, syntax/access rule, and PL/pgSQL raise. These are safe to echo.
-const CLIENT_CLASSES = new Set(['22', '23', '40', '42', 'P0']);
+export const CLIENT_CLASSES = new Set(['22', '23', '40', '42', 'P0']);
 
 // Errors raised by Postgres (pg or PGlite) carry a 5-character SQLSTATE and a severity.
-function isPgError(e: unknown): e is { code: string; message: string } {
+export function isPgError(e: unknown): e is { code: string; message: string } {
   if (!(e instanceof Error)) return false;
   const { code, severity } = e as { code?: unknown; severity?: unknown };
   return typeof code === 'string' && SQLSTATE.test(code) && typeof severity === 'string';

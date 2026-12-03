@@ -10,6 +10,8 @@ const rainMutate = vi.fn()
 const generateMutate = vi.fn()
 const rescheduleMutate = vi.fn()
 const completeReminderMutate = vi.fn()
+const createCustomerMutate = vi.fn()
+const createJobMutate = vi.fn()
 let updatePending = false
 const hookOptions: Record<string, unknown> = {}
 let reminders: { id: string; reminder_date: string; note: string; is_completed: boolean; customers: { name: string } | null; prospect_name: string | null }[] = []
@@ -22,12 +24,12 @@ vi.mock('@/hooks/useJobs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useJobs')>()),
   useJobs: () => ({ data: jobs, isLoading: false, isError: jobsError, isSuccess: !jobsError && !jobsPaused, isFetching: false, refetch: refetchJobs }),
   useUpdateJob: (o?: unknown) => (hookOptions.updateJob = o, { mutate: updateJob, isPending: updatePending }),
-  useCreateJob: () => ({ mutateAsync: vi.fn() }),
+  useCreateJob: () => ({ mutateAsync: createJobMutate, mutate: createJobMutate }),
   useRescheduleJob: (o?: unknown) => (hookOptions.reschedule = o, { mutate: rescheduleMutate, isPending: false }),
   useRainDay: () => ({ mutate: rainMutate, isPending: false }),
 }))
 vi.mock('@/hooks/useCustomers', () => ({
-  useCreateCustomer: () => ({ mutateAsync: vi.fn() }),
+  useCreateCustomer: () => ({ mutateAsync: createCustomerMutate, mutate: createCustomerMutate }),
   useCustomers: () => ({ data: [] }),
 }))
 vi.mock('@/hooks/useReminders', () => ({
@@ -417,6 +419,90 @@ describe('MyDay field actions that fail (alc-9ii)', () => {
     generateMutate.mockImplementation((_vars, opts) => opts?.onError?.(noSignal()))
     renderWithProviders(<MyDay />)
     expect(screen.getByRole('alert')).toHaveTextContent("Couldn't check for recurring visits")
+  })
+})
+
+describe('MyDay Won — Add to Schedule converts in one request (alc-34e)', () => {
+  const CONVERT_URL = '/api/quote-visits/job-1/convert'
+  let fetchMock: ReturnType<typeof vi.fn>
+  const convertCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/quote-visits/'))
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+
+  beforeEach(() => {
+    jobs = [quoteVisit('in_progress')]
+    jobsError = false
+    jobsPaused = false
+    reminders = []
+    refetchJobs.mockClear()
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  async function submitConvert() {
+    const user = userEvent.setup()
+    renderWithProviders(<MyDay />)
+    await user.click(screen.getByRole('button', { name: /Won/ }))
+    expect(screen.getByRole('heading', { name: 'Add to Schedule' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Create Customer & Job' }))
+    return user
+  }
+
+  it('makes one call to the convert endpoint and no createCustomer, createJob or updateJob calls', async () => {
+    fetchMock.mockResolvedValue(json(200, { data: { customer: { id: 'cust-1' }, job: { id: 'job-9' } } }))
+    await submitConvert()
+
+    await vi.waitFor(() => expect(screen.queryByRole('heading', { name: 'Add to Schedule' })).not.toBeInTheDocument())
+    expect(convertCalls()).toHaveLength(1)
+    const [url, init] = convertCalls()[0]
+    expect(url).toBe(CONVERT_URL)
+    expect(init.method).toBe('POST')
+    const sent = JSON.parse(init.body)
+    expect(sent.customer).toMatchObject({ name: 'Pat Lee', phone: '502-555-0100', property_address: '9 Elm St, Louisville KY' })
+    expect(sent.job).toMatchObject({ service_type: 'mowing', estimated_price: null })
+    expect(sent.job.scheduled_date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    expect(createCustomerMutate).not.toHaveBeenCalled()
+    expect(createJobMutate).not.toHaveBeenCalled()
+    expect(updateJob).not.toHaveBeenCalled()
+    expect(refetchJobs).toHaveBeenCalled()
+  })
+
+  it('when the convert fails, the modal stays open with an error alert and can be sent again', async () => {
+    fetchMock.mockResolvedValue(json(503, { error: { code: 'DB_UNAVAILABLE', message: 'Database unavailable' } }))
+    await submitConvert()
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent("Couldn't add Pat Lee to the schedule")
+    expect(alert).toHaveTextContent('Nothing was saved (Database unavailable)')
+    expect(screen.getByRole('heading', { name: 'Add to Schedule' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Create Customer & Job' })).toBeEnabled()
+    expect(convertCalls()).toHaveLength(1)
+    expect(createCustomerMutate).not.toHaveBeenCalled()
+    expect(createJobMutate).not.toHaveBeenCalled()
+    expect(refetchJobs).not.toHaveBeenCalled()
+  })
+
+  it('with no signal, the alert says nothing was saved because there is no signal', async () => {
+    fetchMock.mockRejectedValue(noSignal())
+    await submitConvert()
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent("Couldn't add Pat Lee to the schedule")
+    expect(alert).toHaveTextContent('No signal')
+    expect(screen.getByRole('heading', { name: 'Add to Schedule' })).toBeInTheDocument()
+  })
+
+  it('a second attempt that goes through clears the alert and closes the modal', async () => {
+    fetchMock
+      .mockRejectedValueOnce(noSignal())
+      .mockResolvedValueOnce(json(200, { data: { customer: { id: 'cust-1' }, job: { id: 'job-9' } } }))
+    const user = await submitConvert()
+    await screen.findByRole('alert')
+    await user.click(screen.getByRole('button', { name: 'Create Customer & Job' }))
+
+    await vi.waitFor(() => expect(screen.queryByRole('heading', { name: 'Add to Schedule' })).not.toBeInTheDocument())
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(convertCalls()).toHaveLength(2)
   })
 })
 

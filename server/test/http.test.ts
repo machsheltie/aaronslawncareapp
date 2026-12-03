@@ -317,3 +317,50 @@ test('featureSummary names each optional feature on/off and never a secret', () 
   );
   for (const secret of Object.values(full)) assert.ok(!line.includes(secret), secret);
 });
+
+// alc-34e: a route path may name a segment (`:id`); the handler gets it in ctx.params.
+async function startWithParams() {
+  const app = createApp({
+    db,
+    config,
+    resolveUser: async () => null,
+    routes: (r) => {
+      r.add('POST', '/api/things/:id/act', async (ctx) => ({ status: 200, json: { params: ctx.params } }));
+      r.add('GET', '/api/things/:id', async (ctx) => ({ status: 200, json: { params: ctx.params } }));
+      r.add('GET', '/api/things/list', async (ctx) => ({ status: 200, json: { exact: true, params: ctx.params } }));
+    },
+  });
+  const server = http.createServer(app);
+  servers.push(server);
+  await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+test('a :param route matches one path segment and passes it to the handler', async () => {
+  const base = await startWithParams();
+  const res = await post(base, '/api/things/abc-123/act', '{}', ORIGIN);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { params: { id: 'abc-123' } });
+  const got = await fetch(base + '/api/things/a%20b');
+  assert.deepEqual(await got.json(), { params: { id: 'a b' } });
+});
+
+test('an exact route wins over a :param route, and gets empty params', async () => {
+  const base = await startWithParams();
+  const res = await fetch(base + '/api/things/list');
+  assert.deepEqual(await res.json(), { exact: true, params: {} });
+});
+
+test('a :param route does not match an empty, extra or malformed segment', async () => {
+  const base = await startWithParams();
+  assert.equal((await post(base, '/api/things//act', '{}', ORIGIN)).status, 404);
+  assert.equal((await post(base, '/api/things/a/b/act', '{}', ORIGIN)).status, 404);
+  assert.equal((await post(base, '/api/things/%E0%A4%A/act', '{}', ORIGIN)).status, 404);
+  assert.equal((await fetch(base + '/api/things/x/act')).status, 404, 'method must match too');
+});
+
+test('a :param route still needs the app Origin for a POST', async () => {
+  const base = await startWithParams();
+  assert.equal((await post(base, '/api/things/abc/act', '{}')).status, 403);
+  assert.equal((await post(base, '/api/things/abc/act', '{}', 'https://evil.example')).status, 403);
+});

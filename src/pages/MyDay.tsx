@@ -1,8 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useRainDayFlow } from '@/hooks/useRainDayFlow'
 import RainDayOutcome from '@/components/RainDayOutcome'
-import { useJobs, useUpdateJob, useCreateJob, useRescheduleJob, SERVICE_TYPES, SERVICE_EQUIPMENT, parseServiceTypes, getServiceLabels } from '@/hooks/useJobs'
-import { useCreateCustomer } from '@/hooks/useCustomers'
+import { useJobs, useUpdateJob, useConvertQuoteVisit, useRescheduleJob, SERVICE_TYPES, SERVICE_EQUIPMENT, parseServiceTypes, getServiceLabels } from '@/hooks/useJobs'
 import { useTodayReminders, useCompleteReminder } from '@/hooks/useReminders'
 import FollowUpForm from '@/components/FollowUpForm'
 import PaymentMethodModal from '@/components/payments/PaymentMethodModal'
@@ -13,11 +12,13 @@ import { useGenerateUpcomingJobs } from '@/hooks/useRecurringSchedules'
 import { useSkipWeek } from '@/hooks/useRecurringSchedules'
 import { geocodeAddress, optimizeRoute, openInMapsApp } from '@/lib/routeOptimizer'
 import type { Stop } from '@/lib/routeOptimizer'
-import type { JobWithCustomer } from '@/hooks/useJobs'
+import type { JobWithCustomer, ConvertQuoteVisitInput } from '@/hooks/useJobs'
 import { addDays, formatDate, todayInLouisville } from '@/lib/dates'
 import { getJobAddress, getJobDisplayName } from '@/lib/prospect'
 import { setBusy } from '@/lib/swUpdate'
 import { ActionError, useActionError } from '@/components/common/ActionError'
+import FormError from '@/components/common/FormError'
+import { failureMessage } from '@/lib/actionError'
 import { FIELD_MUTATION } from '@/lib/queryClient'
 
 function getToday() {
@@ -46,8 +47,7 @@ export default function MyDay() {
   const [rescheduleDate, setRescheduleDate] = useState('')
   const [showFollowUp, setShowFollowUp] = useState(false)
   const [convertJobId, setConvertJobId] = useState<string | null>(null)
-  const createCustomer = useCreateCustomer()
-  const createNewJob = useCreateJob()
+  const convertQuoteVisit = useConvertQuoteVisit(FIELD_MUTATION)
 
   const { data: reminders } = useTodayReminders()
   const completeReminder = useCompleteReminder(FIELD_MUTATION)
@@ -558,20 +558,9 @@ export default function MyDay() {
       {convertJobId && <ConvertQuoteModal
         job={todayJobs?.find(j => j.id === convertJobId) ?? null}
         onClose={() => setConvertJobId(null)}
-        onConvert={async (customerData, jobData) => {
-          // Create customer
-          const newCustomer = await createCustomer.mutateAsync(customerData)
-          // Create the service job
-          await createNewJob.mutateAsync({
-            customer_id: newCustomer.id,
-            ...jobData,
-          })
-          // Mark original quote visit as completed
-          await updateJob.mutateAsync({
-            id: convertJobId!,
-            status: 'completed',
-            actual_end_time: new Date().toISOString(),
-          })
+        onConvert={async (customer, job) => {
+          // One request: customer, service job and closing the visit commit together or not at all.
+          await convertQuoteVisit.mutateAsync({ quoteVisitId: convertJobId, customer, job })
           setConvertJobId(null)
           refetch()
         }}
@@ -908,10 +897,7 @@ function ConvertQuoteModal({
 }: {
   job: JobWithCustomer | null
   onClose: () => void
-  onConvert: (
-    customer: { name: string; phone: string; property_address: string; property_city: string; property_state: string; property_zip: string; email: string | null; property_size: string },
-    job: { service_type: string; scheduled_date: string; estimated_price: number | null; notes: string | null }
-  ) => Promise<void>
+  onConvert: (customer: ConvertQuoteVisitInput['customer'], job: ConvertQuoteVisitInput['job']) => Promise<void>
 }) {
   const [name, setName] = useState('')
   const [phone, setPhone] = useState('')
@@ -920,6 +906,7 @@ function ConvertQuoteModal({
   const [schedDate, setSchedDate] = useState('')
   const [price, setPrice] = useState('')
   const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
 
   // Pre-fill from quote visit notes
   useEffect(() => {
@@ -942,6 +929,7 @@ function ConvertQuoteModal({
   const handleSubmit = async () => {
     if (!name || !phone || !address || !serviceType || !schedDate) return
     setSaving(true)
+    setError(null)
     try {
       await onConvert(
         {
@@ -961,7 +949,9 @@ function ConvertQuoteModal({
           notes: null,
         }
       )
-    } catch {
+    } catch (err) {
+      // Nothing was saved (the server rolls the whole convert back); keep the form so Aaron can retry.
+      setError(failureMessage(`Couldn't add ${name} to the schedule`, err))
       setSaving(false)
     }
   }
@@ -1003,6 +993,8 @@ function ConvertQuoteModal({
             <input value={price} onChange={e => setPrice(e.target.value)} type="number" step="0.01" placeholder="0.00" className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm" />
           </div>
         </div>
+
+        <FormError message={error} className="mt-4" />
 
         <div className="flex gap-2 mt-4">
           <button

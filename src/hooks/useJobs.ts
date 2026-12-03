@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { api } from '@/lib/api'
+import { api, apiFetch, toApiError } from '@/lib/api'
 import type { MutationNetworkOptions } from '@/lib/queryClient'
 import { moveJobsToDate } from '@/lib/rainDay'
 import type { Database } from '@/types/supabase'
@@ -113,6 +113,48 @@ export function useUpdateJob(options?: MutationNetworkOptions) {
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['jobs'] })
       queryClient.setQueryData(['jobs', data.id], data)
+    },
+  })
+}
+
+/** What "Won — Add to Schedule" collects: the new customer and their first service job. */
+export type ConvertQuoteVisitInput = {
+  quoteVisitId: string
+  customer: {
+    name: string
+    phone: string
+    property_address: string
+    property_city: string
+    property_state: string
+    property_zip: string
+    email: string | null
+    property_size: string
+  }
+  job: { service_type: string; scheduled_date: string; estimated_price: number | null; notes: string | null }
+}
+
+/**
+ * Turns a quote visit into a customer and a service job, and closes the visit, in one server request
+ * (one transaction, alc-34e). The server answers a repeat for the same visit with the first result,
+ * so retrying after a failure never makes a second customer.
+ */
+export function useConvertQuoteVisit(options?: MutationNetworkOptions) {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    ...options,
+    mutationFn: async ({ quoteVisitId, customer, job }: ConvertQuoteVisitInput) => {
+      const res = await apiFetch(`/api/quote-visits/${encodeURIComponent(quoteVisitId)}/convert`, {
+        method: 'POST',
+        body: JSON.stringify({ customer, job }),
+      })
+      if (!res.ok) throw await toApiError(res)
+      const json = await res.json()
+      return json.data as { customer: { id: string }; job: Job | null }
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['jobs'] })
+      queryClient.invalidateQueries({ queryKey: ['customers'] })
     },
   })
 }

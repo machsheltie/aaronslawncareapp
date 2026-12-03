@@ -96,7 +96,7 @@ export function createApp(deps: {
 
     let body: unknown;
     if (!safe) body = route.rawBody === undefined ? await readJson(req, BODY_LIMIT) : await readRaw(req, route.rawBody);
-    send(res, await route.handler({ req, url, ip: clientIp(req), cookies, body, user }), state);
+    send(res, await route.handler({ req, url, ip: clientIp(req), cookies, body, user, params: route.params }), state);
   }
 
   return (req, res) => {

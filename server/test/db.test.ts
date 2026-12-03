@@ -45,3 +45,77 @@ test('createPgDb logs idle-client pool errors instead of crashing', async () => 
   }
   await db.end();
 });
+
+// alc-34e: db.transaction runs a function on one pooled connection between BEGIN and COMMIT.
+function fakePoolClient(opts: { failOn?: RegExp } = {}) {
+  const sent: string[] = [];
+  const released: unknown[] = [];
+  const client = {
+    async query(text: string, params?: unknown[]) {
+      sent.push(params ? `${text} ${JSON.stringify(params)}` : text);
+      if (opts.failOn?.test(text)) throw new Error(`failed: ${text}`);
+      return { rows: [{ text }] };
+    },
+    release(err?: unknown) {
+      released.push(err ?? null);
+    },
+  };
+  return { client, sent, released };
+}
+
+async function withFakeConnect<T>(client: unknown, fn: (db: ReturnType<typeof createPgDb>) => Promise<T>): Promise<T> {
+  const proto = pg.Pool.prototype as unknown as { connect: () => Promise<unknown> };
+  const original = proto.connect;
+  proto.connect = async () => client;
+  const db = createPgDb(URL);
+  try {
+    return await fn(db);
+  } finally {
+    proto.connect = original;
+    await db.end();
+  }
+}
+
+test('transaction: BEGIN, the work on the same connection, COMMIT, then the connection goes back', async () => {
+  const { client, sent, released } = fakePoolClient();
+  const result = await withFakeConnect(client, (db) =>
+    db.transaction(async (tx) => {
+      const { rows } = await tx.query<{ text: string }>('select $1::int', [1]);
+      return rows[0].text;
+    }),
+  );
+  assert.equal(result, 'select $1::int');
+  assert.deepEqual(sent, ['BEGIN', 'select $1::int [1]', 'COMMIT']);
+  assert.deepEqual(released, [null]);
+});
+
+test('transaction: a throw inside rolls back, releases the connection and rethrows', async () => {
+  const { client, sent, released } = fakePoolClient();
+  const boom = new Error('job insert failed');
+  await assert.rejects(
+    withFakeConnect(client, (db) =>
+      db.transaction(async (tx) => {
+        await tx.query('insert into customers default values');
+        throw boom;
+      }),
+    ),
+    (e) => e === boom,
+  );
+  assert.deepEqual(sent, ['BEGIN', 'insert into customers default values', 'ROLLBACK']);
+  assert.deepEqual(released, [null]);
+});
+
+test('transaction: when ROLLBACK itself fails the connection is discarded, and the first error is the one thrown', async () => {
+  const { client, released } = fakePoolClient({ failOn: /ROLLBACK/ });
+  const boom = new Error('job insert failed');
+  await assert.rejects(
+    withFakeConnect(client, (db) =>
+      db.transaction(async () => {
+        throw boom;
+      }),
+    ),
+    (e) => e === boom,
+  );
+  assert.equal(released.length, 1);
+  assert.ok(released[0] instanceof Error, 'release(err) tells the pool to destroy the connection');
+});
