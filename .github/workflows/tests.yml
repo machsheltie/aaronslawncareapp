@@ -27,6 +27,8 @@ jobs:
           cache: npm
           cache-dependency-path: ./package-lock.json
       - run: npm ci
+      # Two hook tests load the server test helpers, which need its packages.
+      - run: npm ci --prefix server
       - run: npm run type-check
       - run: npm test
       - run: npm run build
